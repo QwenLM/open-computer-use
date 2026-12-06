@@ -1,4 +1,4 @@
-# cua-driver-rs installer (Windows) — download the latest cua-driver-rs
+﻿# cua-driver-rs installer (Windows) — download the latest cua-driver-rs
 # release zip from GitHub Releases and wire it up via a chain of
 # directory junctions, so future upgrades / rollbacks retarget a
 # junction instead of overwriting files. Sudo-free, no Developer Mode
@@ -123,7 +123,7 @@ $ThemeBinaryName = "cua-cursor-theme.exe"
 # where the baked line hasn't been updated yet.
 #
 # ~~~ BAKED_VERSION: must match the release version in this change ~~~
-$Script:CuaDriverRsBakedVersion = "0.28.0"
+$Script:CuaDriverRsBakedVersion = "0.29.0"
 # ~~~ END_BAKED_VERSION ~~~
 $CursorThemeRequiredFrom = [version]"0.12.7"
 $LegacyUiaRequiredFrom = [version]"0.2.8"
