@@ -22,12 +22,25 @@ test('getApp emits its one native full AX result; observations forward driver te
   assert.deepEqual(f.calls.at(-1), ['get_ax_state', { app: 'org.fixture', force_full: true, max_text_chars: 20000, deliver: false }]);
   assert.equal(f.written.length, 1);
 });
+test('getApp forwards AX observation options, not caller-supplied session or delivery controls', async () => {
+  const f = fixture();
+  await f.cua.getApp('Fixture', {
+    emit: false, forceFull: true, maxTextChars: 24000, maxElements: 100, maxDepth: 9,
+    session: 'other', deliver: true,
+  });
+  assert.deepEqual(f.calls, [['get_app', {
+    app: 'Fixture', deliver: false, force_full: true, max_text_chars: 24000, max_elements: 100, max_depth: 9,
+  }]]);
+  assert.deepEqual(f.written, []);
+});
 test('screenshot-only is a distinct native operation and actual MIME is preserved', async () => {
   const f = fixture(); const app = await f.cua.getApp('Fixture');
   await app.getScreenshot();
-  assert.equal(f.calls.at(-1)[0], 'get_screenshot');
+  assert.deepEqual(f.calls.at(-1), ['get_screenshot', { app: 'org.fixture', deliver: true }]);
   assert.deepEqual(f.images, ['data:image/png;base64,AQ==']);
-  await app.getAXStateAndScreenshot({ emit: false }); assert.equal(f.images.length, 1);
+  await app.getAXStateAndScreenshot({ emit: false, maxTextChars: 24000, forceFull: true });
+  assert.deepEqual(f.calls.at(-1), ['get_ax_state_and_screenshot', { app: 'org.fixture', deliver: false, max_text_chars: 24000, force_full: true }]);
+  assert.equal(f.images.length, 1);
 });
 test('actions return void, preserve advisories and send once with click modifiers', async () => {
   const f = fixture(); const app = await f.cua.getApp('Fixture');
@@ -96,7 +109,7 @@ function cellFixture() {
   const controller = new AbortController();
   const signal = controller.signal;
   let cell = { id: 'one', droppedTags: [] };
-  let fail = false;
+  let failureCode;
   const runtime = {
     signal,
     write(value, meta) { written.push({ value, meta }); },
@@ -107,7 +120,7 @@ function cellFixture() {
   const computer = new ComputerUse({ callTool(name, raw, opts) {
     const args = JSON.parse(raw); calls.push({ name, args, opts });
     if (name === 'get_screenshot') assert.equal(args.force_full, undefined, 'native screenshots do not accept force_full');
-    if (fail) return { isError: true, text: 'refused', structuredJson: JSON.stringify({ code: 'refused', sent: false, delivery: 'not_delivered', retry: 'safe' }) };
+    if (failureCode) return { isError: true, text: failureCode, structuredJson: JSON.stringify({ code: failureCode, sent: false, delivery: 'not_delivered', retry: 'safe' }) };
     if (name === 'wait_for') return { text: 'met after 25 ms', structuredJson: JSON.stringify({ met: true, elapsed_ms: 25 }) };
     const app = args.app === 'Other' ? 'other' : 'fixture';
     return {
@@ -117,7 +130,7 @@ function cellFixture() {
     };
   } });
   return { cua: createCua(runtime, { computer }), runtime, calls, written, images, signal, controller,
-    fail() { fail = true; },
+    setError(code) { failureCode = code; },
     end() { for (const hook of hooks) hook(); },
     next(droppedTags = []) { cell = { id: cell.id + 'x', droppedTags }; },
     clear() { written.length = 0; images.length = 0; },
@@ -157,7 +170,7 @@ test('advisories flush before any CUA error and at cell end without leaking into
   await app.click(1); f.end();
   assert.match(f.written[0].value, /Observe before retrying/);
   f.next(); f.clear(); f.end(); assert.equal(f.written.length, 0);
-  await app.click(1); f.fail();
+  await app.click(1); f.setError('refused');
   await assert.rejects(f.cua.getState(), (error) => error.delivery === 'not_delivered' && error.retry === 'safe' && error.sent === false);
   assert.equal(f.written.length, 1);
   assert.match(f.written[0].value, /fixture: click/);
@@ -187,7 +200,14 @@ test('truncation feedback forces the next displayed AX observation even after a 
   await app.getAXState(); assert.equal(f.calls.at(-1).args.force_full, undefined);
   f.end(); f.next([{ source: 'cua.state', app: 'fixture' }]);
   await f.cua.getApp('Fixture', { emit: false });
-  await f.cua.getApp('Fixture'); assert.equal(f.calls.at(-1).args.force_full, true);
+  f.clear(); f.setError('invalid_arguments');
+  await assert.rejects(f.cua.getApp('Fixture', { maxTextChars: 511 }), { code: 'invalid_arguments', sent: false });
+  assert.deepEqual(f.calls.at(-1).args, { app: 'Fixture', deliver: true, force_full: true, max_text_chars: 511 });
+  assert.equal(f.written.length, 0);
+  f.setError();
+  await f.cua.getApp('Fixture', { forceFull: false, maxTextChars: 24000 });
+  assert.deepEqual(f.calls.at(-1).args, { app: 'Fixture', deliver: true, force_full: true, max_text_chars: 24000 });
+  await app.getAXState(); assert.equal(f.calls.at(-1).args.force_full, undefined);
 });
 
 test('waitFor remains quiet and action wait options preserve the advisory facts', async () => {

@@ -1,5 +1,11 @@
 import type { SessionOutput } from '../dist/index.js';
 export interface CallOptions { signal?: AbortSignal }
+export interface AXObservationOptions extends CallOptions {
+  forceFull?: boolean;
+  maxTextChars?: number;
+  maxElements?: number;
+  maxDepth?: number;
+}
 export interface ComputerUseOptions extends CallOptions {
   session?: string;
   sessionTtlSeconds?: number;
@@ -35,6 +41,6 @@ export class ComputerUse {
   reconnect(options?: CallOptions): Promise<{ connectionGeneration: number }>;
   appCall(name: string, args?: Record<string, unknown>, options?: CallOptions & { readOnly?: boolean }): Promise<DriverObservation>;
   getState(options?: CallOptions): Promise<DriverObservation>;
-  getApp(selector: string, options?: CallOptions & { deliver?: boolean; forceFull?: boolean }): Promise<{ app: ComputerUseApp; initial: DriverObservation }>;
+  getApp(selector: string, options?: AXObservationOptions & { deliver?: boolean }): Promise<{ app: ComputerUseApp; initial: DriverObservation }>;
   close(): Promise<void>;
 }

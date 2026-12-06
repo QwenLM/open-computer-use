@@ -1,16 +1,12 @@
-import type { ComputerUse, CallOptions } from './index.js';
+import type { ComputerUse, CallOptions, AXObservationOptions } from './index.js';
 import type { Browser, BrowserTab } from '@qwen-code/browser-use';
 export interface RuntimeOutput {
   write(value: unknown, meta?: { tag?: { source: 'cua.state'; app: string }; advisory?: { items: string[]; count: number } }): void;
   emitImage(value: string | Uint8Array, meta?: { tag: { source: 'cua.state'; app: string } }): void | Promise<void>;
   readonly signal?: AbortSignal;
 }
-export interface ObservationOptions extends CallOptions {
+export interface ObservationOptions extends AXObservationOptions {
   emit?: boolean;
-  forceFull?: boolean;
-  maxTextChars?: number;
-  maxElements?: number;
-  maxDepth?: number;
 }
 export type WaitMatch = { text: string } | { element: { role: string; name?: string } | { role?: string; name: string } };
 export type WaitCondition = WaitMatch | { gone: WaitMatch } | { window: 'opened' | 'closed' } | { surface: 'menu' | 'sheet' | 'dialog' | 'alert' };
@@ -61,6 +57,6 @@ export interface CuaRuntime {
   [Symbol.asyncDispose](): Promise<void>;
   rewriteDocumentation(): string;
   getState(options?: CallOptions & { emit?: boolean }): Promise<string>;
-  getApp(selector: string, options?: CallOptions & { emit?: boolean }): Promise<RuntimeApp>;
+  getApp(selector: string, options?: ObservationOptions): Promise<RuntimeApp>;
 }
 export function createCua(output: RuntimeOutput, options?: { computer?: ComputerUse }): CuaRuntime;

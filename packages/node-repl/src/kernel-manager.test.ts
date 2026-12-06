@@ -555,7 +555,7 @@ describe('NodeReplKernelManager', () => {
   );
 
   it(
-    'keeps function and class bindings mutable but non-redeclarable',
+    'keeps function and class bindings mutable and redeclarable across cells',
     async () => {
       await run(
         'function mutableFunction() { return 1; } class MutableClass { static value() { return 1; } }',
@@ -567,15 +567,20 @@ describe('NodeReplKernelManager', () => {
           ),
         ),
       ).toEqual(['2|2']);
-      expect((await run('function mutableFunction() {}')).status).toBe('error');
-      expect((await run('class MutableClass {}')).status).toBe('error');
+      expect(
+        (await run('function mutableFunction() { return 3; }')).status,
+      ).toBe('ok');
+      expect(
+        (await run('class MutableClass { static value() { return 4; } }'))
+          .status,
+      ).toBe('ok');
       expect(
         texts(
           await run(
             'nodeRepl.write(`${mutableFunction()}|${MutableClass.value()}`);',
           ),
         ),
-      ).toEqual(['2|2']);
+      ).toEqual(['3|4']);
     },
     TEST_TIMEOUT,
   );
@@ -606,8 +611,8 @@ describe('NodeReplKernelManager', () => {
       expect((await run('var mutable = 9;')).status).toBe('ok');
       expect(texts(await run('nodeRepl.write(mutable);'))).toEqual(['9']);
       expect((await run(String.raw`const \u0061 = 1;`)).status).toBe('ok');
-      expect((await run('const a = 2;')).status).toBe('error');
-      expect(texts(await run('nodeRepl.write(a);'))).toEqual(['1']);
+      expect((await run('const a = 2;')).status).toBe('ok');
+      expect(texts(await run('nodeRepl.write(a);'))).toEqual(['2']);
     },
     TEST_TIMEOUT,
   );
@@ -657,7 +662,7 @@ describe('NodeReplKernelManager', () => {
   );
 
   it(
-    'preserves const, let, and var declaration semantics across cells',
+    'preserves const immutability on reassignment while allowing cross-cell redeclaration',
     async () => {
       await run('const fixed = 1; let changeable = 1; var rerunnable = 1;');
 
@@ -666,13 +671,19 @@ describe('NodeReplKernelManager', () => {
       expect(fixedAssignment.error?.message).toContain(
         'Assignment to constant variable',
       );
-      expect((await run('const fixed = 2;')).status).toBe('error');
-      expect((await run('var fixed = 2;')).status).toBe('error');
+      // Redeclaring across cells updates the binding, and an error before
+      // redeclaration preserves the prior binding.
+      expect(
+        (await run('throw new Error("before"); const fixed = 99;')).status,
+      ).toBe('error');
+      expect(texts(await run('nodeRepl.write(fixed);'))).toEqual(['1']);
+      expect((await run('const fixed = 2;')).status).toBe('ok');
+      expect((await run('fixed = 3;')).status).toBe('error');
 
       expect(
         texts(await run('changeable = 2; nodeRepl.write(changeable);')),
       ).toEqual(['2']);
-      expect((await run('let changeable = 3;')).status).toBe('error');
+      expect((await run('let changeable = 3;')).status).toBe('ok');
 
       expect(
         texts(await run('var rerunnable; nodeRepl.write(rerunnable);')),
@@ -682,7 +693,7 @@ describe('NodeReplKernelManager', () => {
         texts(
           await run('nodeRepl.write(`${fixed}|${changeable}|${rerunnable}`);'),
         ),
-      ).toEqual(['1|2|2']);
+      ).toEqual(['2|3|2']);
     },
     TEST_TIMEOUT,
   );

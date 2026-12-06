@@ -488,6 +488,7 @@ pub unsafe fn copy_action_names(element: AXUIElementRef) -> Vec<String> {
 pub struct CopiedAXActions {
     pub actions: Vec<String>,
     pub complete: bool,
+    pub stale: bool,
 }
 
 pub unsafe fn copy_action_names_with_status(element: AXUIElementRef) -> CopiedAXActions {
@@ -497,12 +498,14 @@ pub unsafe fn copy_action_names_with_status(element: AXUIElementRef) -> CopiedAX
         return CopiedAXActions {
             actions: Vec::new(),
             complete: attribute_error_is_complete("AXActionNames", err),
+            stale: err == kAXErrorInvalidUIElement,
         };
     }
     if names.is_null() {
         return CopiedAXActions {
             actions: Vec::new(),
             complete: null_value_incomplete("AXActionNames"),
+            stale: false,
         };
     }
     // Use CFArray<CFStr> (the typed wrapper) to satisfy FromVoid bound.
@@ -518,7 +521,11 @@ pub unsafe fn copy_action_names_with_status(element: AXUIElementRef) -> CopiedAX
             }
         }
     }
-    CopiedAXActions { actions, complete }
+    CopiedAXActions {
+        actions,
+        complete,
+        stale: false,
+    }
 }
 
 /// Read the on-screen center of an AX element (AXPosition + AXSize → center).
@@ -719,7 +726,7 @@ pub fn focused_window_id_of_pid(pid: i32) -> Option<u32> {
         if app.is_null() {
             return None;
         }
-        let _ = AXUIElementSetMessagingTimeout(app, 0.1);
+        let _ = AXUIElementSetMessagingTimeout(app, 0.5);
         let window = copy_element_attr(app, "AXFocusedWindow");
         CFRelease(app as CFTypeRef);
         let window = window?;

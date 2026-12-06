@@ -487,12 +487,14 @@ export async function prepareNodeReplCell(
     if (tree.rootNode.hasError) {
       throw new Error('JavaScript syntax could not be parsed safely');
     }
-    const carriedNames = new Set(
-      options.previousBindings.map(({ name }) => name),
+    const carriedVarNames = new Set(
+      options.previousBindings
+        .filter(({ kind }) => kind === 'var')
+        .map(({ name }) => name),
     );
     const carriedVars = carriedVarEdits(
       tree.rootNode,
-      carriedNames,
+      carriedVarNames,
       generatedPrefix(tree.rootNode, options.cellId, options.previousBindings),
     );
     if (carriedVars.edits.length > 0) {
@@ -566,9 +568,22 @@ export async function prepareNodeReplCell(
       );
     }
     for (const name of exportedBindings.keys()) currentBindings.delete(name);
+    // Allow top-level redeclaration of previous bindings across cells (matching
+    // persistent REPL ergonomics) while preserving `var`-over-`var` live closure
+    // semantics handled by `carriedVarEdits`, error rollback, and `const`
+    // immutability on non-redeclaring reassignment.
+    const redeclaredNames = new Set<string>();
+    for (const [name, kind] of currentBindings) {
+      const previousKind = previousBindingsByName.get(name);
+      if (previousKind && !(kind === 'var' && previousKind === 'var')) {
+        redeclaredNames.add(name);
+      }
+    }
     const allBindingsByName = new Map(previousBindingsByName);
     for (const [name, kind] of currentBindings) {
-      if (!allBindingsByName.has(name)) allBindingsByName.set(name, kind);
+      if (!allBindingsByName.has(name) || redeclaredNames.has(name)) {
+        allBindingsByName.set(name, kind);
+      }
     }
     const allBindings = [...allBindingsByName]
       .map(([name, kind]) => ({ name, kind }))
@@ -612,7 +627,7 @@ export async function prepareNodeReplCell(
         .map(({ name }) => {
           const key = JSON.stringify(name);
           return `[${key}]:${
-            previousBindingsByName.has(name)
+            previousBindingsByName.has(name) && !redeclaredNames.has(name)
               ? `${previousNamespace}[${key}]`
               : `{get value(){return ${name};},set value(${prefix}value){${name}=${prefix}value;}}`
           }`;
@@ -622,21 +637,30 @@ export async function prepareNodeReplCell(
         ({ name }) =>
           `${snapshotName}[${JSON.stringify(name)}] = {binding:${previousNamespace}[${JSON.stringify(name)}],value:${previousNamespace}[${JSON.stringify(name)}].value};`,
       ),
-      ...previousBindings.map(
-        ({ name, kind }) =>
-          `${kind} ${name} = ${previousNamespace}[${JSON.stringify(name)}].value;`,
-      ),
+      ...previousBindings
+        .filter(({ name }) => !redeclaredNames.has(name))
+        .map(
+          ({ name, kind }) =>
+            `${kind} ${name} = ${previousNamespace}[${JSON.stringify(name)}].value;`,
+        ),
     ].join('');
 
     // Guard every user-authored async suspension point. Cancelling a cell must
     // prevent its continuation from resuming later even when the awaited value
     // itself cannot be cancelled. Explicit terminal barriers registered by an
     // API through signal.waitUntil are still drained by the kernel.
+    const inheritedCarriedNames = new Set(
+      [...previousBindingsByName.keys()].filter(
+        (name) => !redeclaredNames.has(name),
+      ),
+    );
     const edits = [
       ...cancellationGuardEdits(root),
-      ...carriedReferenceEdits(root, carriedNames, previousNamespace),
+      ...carriedReferenceEdits(root, inheritedCarriedNames, previousNamespace),
     ];
-    const activeBindings = new Map(previousBindingsByName);
+    const activeBindings = new Map(
+      [...previousBindingsByName].filter(([name]) => !redeclaredNames.has(name)),
+    );
     // `var` declarations hoist to the top of module scope and exist (as
     // undefined) before their declaring statement runs. Seed them up front so a
     // statement-boundary snapshot taken BEFORE the declaration still carries any

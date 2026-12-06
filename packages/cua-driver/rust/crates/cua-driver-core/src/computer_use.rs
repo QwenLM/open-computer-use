@@ -495,7 +495,7 @@ impl AppState {
         })
     }
 
-    fn render(&mut self, raw: &str, budget: usize) -> String {
+    fn render(&mut self, raw: &str, budget: usize) -> (String, bool) {
         let mut lines = Vec::new();
         let mut chars = 0;
         for line in raw.lines() {
@@ -521,16 +521,17 @@ impl AppState {
             } else {
                 line.to_owned()
             };
-            if chars + rendered.chars().count() + 1 > budget.saturating_sub(100) {
+            let line_chars = rendered.chars().count() + 1;
+            if chars + line_chars > budget.saturating_sub(100) {
                 lines.push(
                     "Text truncated. Request force_full:true with a larger max_text_chars.".into(),
                 );
-                break;
+                return (lines.join("\n"), true);
             }
-            chars += rendered.chars().count() + 1;
+            chars += line_chars;
             lines.push(rendered);
         }
-        lines.join("\n")
+        (lines.join("\n"), false)
     }
 }
 
@@ -652,10 +653,15 @@ impl ComputerUseRuntime {
             let inventory = checked(call("list_windows", json!({})).await, false)?;
             let windows = inventory.structured_content.as_ref()
                 .and_then(|value| value["windows"].as_array()).into_iter().flatten()
-                .map(|window| {
+                .filter_map(|window| {
                     let app = apps.as_array().into_iter().flatten()
-                        .find(|app| app["pid"] == window["pid"]);
-                    json!({"app":app.map(identity),"title":window["title"],"minimized":window["minimized"]})
+                        .find(|app| app["pid"] == window["pid"])
+                        .map(identity);
+                    let title = window["title"].as_str().unwrap_or("");
+                    if app.is_none() && title.is_empty() {
+                        return None;
+                    }
+                    Some(json!({"app":app,"title":window["title"],"minimized":window["minimized"]}))
                 }).collect::<Vec<_>>();
             let apps = apps
                 .as_array()
@@ -669,7 +675,7 @@ impl ComputerUseRuntime {
                 .collect::<Vec<_>>();
             let inventory = json!({"apps":apps,"windows":windows});
             return Ok(
-                ToolResult::text(serde_json::to_string_pretty(&inventory).unwrap())
+                ToolResult::text(serde_json::to_string(&inventory).unwrap())
                     .with_structured(inventory),
             );
         }
@@ -803,7 +809,7 @@ impl ComputerUseRuntime {
             let budget = args
                 .get("max_text_chars")
                 .and_then(Value::as_u64)
-                .unwrap_or(12000);
+                .unwrap_or(24000);
             if !(512..=1000000).contains(&budget) {
                 return Err(error(
                     "invalid_arguments",
@@ -901,12 +907,14 @@ impl ComputerUseRuntime {
             let mode = structured["observation_revision"]["mode"]
                 .as_str()
                 .unwrap_or("full");
-            let mut body = if screenshot_only {
-                "Window screenshot.".to_owned()
+            let (mut body, text_truncated) = if screenshot_only {
+                ("Window screenshot.".to_owned(), false)
             } else {
                 next.render(raw.unwrap_or_default(), budget as usize)
             };
-            if body.contains("Text truncated. Request force_full:true") {
+            // A partial delivered view cannot be a diff base. A private read,
+            // however, cannot invalidate the last complete view of this lineage.
+            if deliver && text_truncated {
                 next.delivered_revision = None;
             }
             let screenshot_error = structured["screenshot_error"]
@@ -917,8 +925,20 @@ impl ComputerUseRuntime {
             } else if name == "get_app" && state.bound_once && mode == "no_change" {
                 body = "(no change)".into();
             }
+            let exact = &structured["background_input"]["exact_window"];
+            let ax_unresolved = exact["status"] == "ax_unresolved"
+                && exact["pid"].as_u64() == Some(pid)
+                && exact["window_id"].as_u64() == Some(window_id);
             if !screenshot_only && structured["capture_complete"] == false {
-                body = format!("Accessibility capture is incomplete; only current captured IDs are actionable. Use a screenshot or a larger capture budget if needed.\n{body}");
+                let note = if ax_unresolved {
+                    "Accessibility capture is incomplete."
+                } else {
+                    "Accessibility capture is incomplete; only current captured IDs are actionable. Use a screenshot or a larger capture budget if needed."
+                };
+                body = format!("{note}\n{body}");
+            }
+            if ax_unresolved {
+                body = format!("Observation only: accessibility could not identify this exact window. Background input, including coordinate clicks, is currently refused.\n{body}");
             }
             if let Some(note) = structured["off_space_staleness"].as_str() {
                 body = format!("{note}\n{body}");
@@ -1367,12 +1387,14 @@ mod tests {
         window: Mutex<u64>,
         screen_width: Mutex<u64>,
         off_space: Mutex<bool>,
+        input_report: Mutex<Option<Value>>,
         calls: Mutex<Vec<(String, Value)>>,
         readiness: Mutex<Vec<(String, Option<std::time::Instant>)>>,
         desktop_image: Mutex<Option<String>>,
         screenshot_failed: Mutex<bool>,
         window_width: Mutex<u64>,
         revision: std::sync::atomic::AtomicU64,
+        tree_text: Mutex<Option<String>>,
         wait_nodes: Mutex<Vec<Value>>,
         extra_windows: Mutex<Vec<Value>>,
         incomplete_window: Mutex<Option<u64>>,
@@ -1431,8 +1453,14 @@ mod tests {
                         "screenshot_scale":1.0,"capture_complete":true,
                         "window_bounds":{"width":*self.fixture.window_width.lock().unwrap(),"height":600},
                         "observation_revision":{"capability":"accessibility.observation_revision.v1","version":1,"serializer_version":"test","projection_version":"test","base_revision_id":args["observation_revision"]["base_revision_id"],"lineage_id":"fixture-lineage","revision_id":format!("r{revision}"),"mode":if args.get("observation_revision").is_none() || args["observation_revision"]["force_full"]==true { "full" } else { "no_change" }},
-                        "tree_markdown":"[100] button Save", "elements":[{"element_id":100,"element_token":"native-token"}],
+                        "tree_markdown":self.fixture.tree_text.lock().unwrap().as_deref().unwrap_or("[100] button Save"), "elements":[{"element_id":100,"element_token":"native-token"}],
                     });
+                    if let Some(report) = self.fixture.input_report.lock().unwrap().as_ref() {
+                        metadata["background_input"] = report.clone();
+                    }
+                    if Some(window) == *self.fixture.incomplete_window.lock().unwrap() {
+                        metadata["capture_complete"] = json!(false);
+                    }
                     if *self.fixture.off_space.lock().unwrap() {
                         metadata["on_current_space"] = json!(false);
                         metadata["off_space_staleness"] = json!("This read may show an older state.");
@@ -1569,6 +1597,49 @@ mod tests {
             reads.last().unwrap().1["observation_revision"]["base_revision_id"],
             "r1"
         );
+    }
+
+    #[test]
+    fn render_preserves_display_ids_and_reports_truncation_separately() {
+        let raw = " [71] Button \"保存\"\n [8] Link \"下载\" focused";
+        let (text, truncated) = AppState::default().render(raw, 24000);
+        assert!(!truncated);
+        assert_eq!(text, " [1] Button \"保存\"\n [2] Link \"下载\" focused");
+    }
+
+    #[tokio::test]
+    async fn only_actual_visible_text_truncation_breaks_the_delivered_baseline() {
+        let (mut registry, fixture, context) = setup();
+        registry.enable_programmatic_computer_use();
+        let marker = "Text truncated. Request force_full:true with a larger max_text_chars.";
+        let ax = |deliver| {
+            call(
+                &registry,
+                context.clone(),
+                "get_ax_state",
+                json!({"app":"Fixture", "max_text_chars":512, "deliver":deliver}),
+                "budget",
+            )
+        };
+        *fixture.tree_text.lock().unwrap() = Some(format!("[100] StaticText {marker:?}"));
+        assert!(text(&ax(true).await).contains(marker)); // literal, not truncation
+        *fixture.tree_text.lock().unwrap() =
+            Some(format!("[100] StaticText \"{}\"", "界".repeat(600)));
+        assert!(text(&ax(false).await).contains(marker)); // hidden full, truncated
+        assert!(text(&ax(true).await).contains(marker)); // visible, truncated
+        *fixture.tree_text.lock().unwrap() = None;
+        assert!(text(&ax(true).await).contains("Save"));
+        let calls = fixture.calls.lock().unwrap();
+        let revisions: Vec<_> = calls
+            .iter()
+            .filter(|(tool, _)| tool == "get_window_state")
+            .map(|(_, args)| &args["observation_revision"])
+            .collect();
+        assert_eq!(revisions.len(), 4);
+        assert_eq!(revisions[1]["pin"], false);
+        assert_eq!(revisions[2]["base_revision_id"], "r1");
+        assert_eq!(revisions[3]["force_full"], true);
+        assert!(revisions[3].get("base_revision_id").is_none());
     }
 
     #[tokio::test]
@@ -2296,6 +2367,90 @@ mod tests {
             );
         }
     }
+    #[tokio::test]
+    async fn exact_target_hint_preserves_observations_without_extra_calls() {
+        let (registry, fixture, context) = setup();
+        *fixture.input_report.lock().unwrap() = Some(json!({
+            "exact_window":{"status":"ax_unresolved","pid":42,"window_id":7}
+        }));
+        *fixture.off_space.lock().unwrap() = true;
+        *fixture.incomplete_window.lock().unwrap() = Some(7);
+        for (name, expected_body) in [
+            ("get_app", "[1] button Save"),
+            ("get_app", "(no change)"),
+            ("get_ax_state", "[1] button Save"),
+            ("get_screenshot", "Window screenshot."),
+            ("get_ax_state_and_screenshot", "[1] button Save"),
+        ] {
+            fixture.calls.lock().unwrap().clear();
+            let result = call(
+                &registry,
+                context.clone(),
+                name,
+                json!({"app":"Fixture"}),
+                "exact-target",
+            )
+            .await;
+            let body = text(&result);
+            assert_ne!(result.is_error, Some(true), "{name}: {body}");
+            assert_eq!(body.matches("Observation only:").count(), 1, "{name}");
+            assert!(body
+                .contains("Background input, including coordinate clicks, is currently refused."));
+            assert!(body.contains("This read may show an older state."));
+            assert_eq!(
+                body.contains("Accessibility capture is incomplete"),
+                name != "get_screenshot"
+            );
+            assert!(!body.contains("IDs are actionable"));
+            assert!(body.contains(expected_body), "{name}: {body}");
+            assert_eq!(
+                result
+                    .content
+                    .iter()
+                    .any(|part| matches!(part, Content::Image { .. })),
+                name.contains("screenshot")
+            );
+            assert!(result.action_record.is_none());
+            let calls = fixture.calls.lock().unwrap();
+            assert_eq!(
+                calls
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>(),
+                ["list_apps", "list_windows", "get_window_state"]
+            );
+            assert_eq!(
+                calls[2].1["include_accessibility"],
+                name != "get_screenshot"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_target_hint_does_not_infer_input_status() {
+        let (registry, fixture, context) = setup();
+        *fixture.off_space.lock().unwrap() = true;
+        for report in [
+            None,
+            Some(json!({"routes":[{"status":"available"}]})),
+            Some(json!({"exact_window":{"status":"ax_unresolved","pid":42}})),
+            Some(json!({"exact_window":{"status":"ax_unresolved","pid":43,"window_id":7}})),
+            Some(json!({"exact_window":{"status":"ax_unresolved","pid":42,"window_id":8}})),
+            Some(json!({"exact_window":{"status":"matched","pid":42,"window_id":7}})),
+        ] {
+            *fixture.input_report.lock().unwrap() = report;
+            let result = call(
+                &registry,
+                context.clone(),
+                "get_ax_state",
+                json!({"app":"Fixture","force_full":true}),
+                "exact-target",
+            )
+            .await;
+            assert_eq!(text(&result), "Fixture — Fixture window (full)\nThis read may show an older state.\n[1] button Save");
+        }
+    }
+
     #[tokio::test]
     async fn app_state_is_transport_isolated_and_options_are_checked_before_native_calls() {
         let (registry, fixture, context) = setup();
