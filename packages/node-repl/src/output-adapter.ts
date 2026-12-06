@@ -276,8 +276,30 @@ export function convertOutcomeToMcpResult(
     NodeReplImageEvent,
     ReturnType<typeof validateImage>
   >();
+  // Deduplicate redundant untagged nodeRepl.write(...) echoes of an already-emitted
+  // auto-displayed observation or documentation block within the same execution
+  // (e.g. `var st = await app.getAXStateAndScreenshot(); nodeRepl.write(st.state);`).
+  // Keeping the earlier (typically tagged) event prevents doubling the output,
+  // hitting the 10k-token budget, and falsely dropping the cua.state revision tag.
+  const DEDUP_MIN_CHARS = 120;
+  const seenLargeWrites = new Set<string>();
+  const duplicateEventIndices = new Set<number>();
+  for (let index = 0; index < outcome.events.length; index++) {
+    const event = outcome.events[index];
+    if (event.type !== 'text' || event.kind !== 'write' || event.advisory) continue;
+    const normalized = event.text.trim();
+    if (normalized.length < DEDUP_MIN_CHARS) continue;
+    if (!event.tag && seenLargeWrites.has(normalized)) {
+      duplicateEventIndices.add(index);
+      continue;
+    }
+    seenLargeWrites.add(normalized);
+  }
+
   if (advisory) {
-    for (const event of outcome.events) {
+    for (let index = 0; index < outcome.events.length; index++) {
+      if (duplicateEventIndices.has(index)) continue;
+      const event = outcome.events[index];
       if (event.type === 'text') {
         originalAdvisoryCount += event.advisory?.count ?? 0;
         if (originalTextUnits <= remainingTextUnits)
@@ -349,6 +371,10 @@ export function convertOutcomeToMcpResult(
 
   const selected: OutputBlock[][] = new Array(outcome.events.length);
   for (let index = outcome.events.length - 1; index >= 0; index--) {
+    if (duplicateEventIndices.has(index)) {
+      selected[index] = [];
+      continue;
+    }
     const event = outcome.events[index];
     if (event.type === 'text') {
       if (summarizeAdvisory && event.advisory) {
@@ -382,12 +408,35 @@ export function convertOutcomeToMcpResult(
       { type: 'image', data: event.data, mimeType: event.mimeType },
     ];
   }
-  for (const selection of selected) {
+  let previousWasStructuredText = false;
+  for (let index = 0; index < selected.length; index++) {
+    const selection = selected[index];
+    if (selection.length === 0) continue;
+    const event = outcome.events[index];
     // Image metadata remains a separate block immediately before its image.
-    if (selection.at(-1)?.type === 'image') blocks.push(...selection);
-    else
-      for (const block of selection)
-        if (block.type === 'text') pushText(blocks, block.text);
+    if (selection.at(-1)?.type === 'image') {
+      blocks.push(...selection);
+      previousWasStructuredText = false;
+      continue;
+    }
+    const isStructuredText =
+      event.type === 'text' &&
+      (event.tag?.source === 'cua.state' || Boolean(event.advisory));
+    for (const block of selection) {
+      if (block.type !== 'text') continue;
+      const previous = blocks.at(-1);
+      if (
+        previous &&
+        previous.type === 'text' &&
+        (previousWasStructuredText || isStructuredText) &&
+        !previous.text.endsWith('\n') &&
+        !block.text.startsWith('\n')
+      ) {
+        pushText(blocks, '\n');
+      }
+      pushText(blocks, block.text);
+    }
+    previousWasStructuredText = isStructuredText;
   }
   reportDroppedTags?.([...droppedTags.values()]);
 

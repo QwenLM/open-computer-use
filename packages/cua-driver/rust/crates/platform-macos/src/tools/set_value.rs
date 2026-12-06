@@ -431,28 +431,61 @@ fn set_value_blocking(
         // write with -25200 yet exposes a readable AXValue + increment/decrement
         // actions).
         let numeric_target = value.trim().parse::<f64>().ok();
+        let has_text_range =
+            role == "AXIncrementor" && unsafe { super::select_text::read_range(element) }.is_some();
+        let prefer_string = prefers_string_ax_value(&role, has_text_range);
         // Read the value before writing so an unchanged field can be reported as
         // idempotent rather than silently indistinguishable from a fresh write.
         let before = unsafe { copy_string_attr(element, "AXValue") };
-        let err = match numeric_target {
-            Some(n) => {
-                let e = unsafe { set_number_attr(element, "AXValue", n) };
-                if e == kAXErrorSuccess {
-                    e
-                } else {
-                    unsafe { set_string_attr(element, "AXValue", value) }
-                }
+        let err = if prefer_string {
+            let e = unsafe { set_string_attr(element, "AXValue", value) };
+            if e == kAXErrorSuccess {
+                e
+            } else if let Some(n) = numeric_target {
+                unsafe { set_number_attr(element, "AXValue", n) }
+            } else {
+                e
             }
-            None => unsafe { set_string_attr(element, "AXValue", value) },
+        } else {
+            match numeric_target {
+                Some(n) => {
+                    let e = unsafe { set_number_attr(element, "AXValue", n) };
+                    if e == kAXErrorSuccess {
+                        e
+                    } else {
+                        unsafe { set_string_attr(element, "AXValue", value) }
+                    }
+                }
+                None => unsafe { set_string_attr(element, "AXValue", value) },
+            }
         };
         if err == kAXErrorSuccess {
-            let after = unsafe { copy_string_attr(element, "AXValue") };
-            let (verified, changed) = classify_write(
+            let mut after = unsafe { copy_string_attr(element, "AXValue") };
+            let (mut verified, mut changed) = classify_write(
                 before.as_deref(),
                 after.as_deref(),
                 value,
                 numeric_target.is_some(),
             );
+            // Electron/Web inputs often commit AXValue asynchronously on the next
+            // render tick; poll briefly before reporting write_not_applied.
+            if verified == Some(false) {
+                for _ in 0..5 {
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    after = unsafe { copy_string_attr(element, "AXValue") };
+                    let next = classify_write(
+                        before.as_deref(),
+                        after.as_deref(),
+                        value,
+                        numeric_target.is_some(),
+                    );
+                    verified = next.0;
+                    changed = next.1;
+                    if verified != Some(false) {
+                        break;
+                    }
+                }
+            }
             if verified == Some(false) {
                 anyhow::bail!("write_not_applied: replacing AXValue did not match value readback; observe before retrying");
             }
@@ -496,6 +529,17 @@ fn set_value_blocking(
             anyhow::bail!("AXUIElementSetAttributeValue(AXValue) failed with error {err}")
         }
     }
+}
+
+/// Text fields and Chromium `<input type="number">` (`AXIncrementor` exposing
+/// `AXSelectedTextRange`) require a `CFString` for `AXValue`. Writing a
+/// `CFNumber` to these controls can return `kAXErrorSuccess` without mutating
+/// the renderer value.
+fn prefers_string_ax_value(role: &str, has_text_selection_range: bool) -> bool {
+    matches!(
+        role,
+        "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox"
+    ) || (role == "AXIncrementor" && has_text_selection_range)
 }
 
 /// Decide what a post-write AXValue read proves.
@@ -1159,5 +1203,18 @@ mod tests {
             outcome.detail,
             "📨 Sent (unverified) AXValue on [4] AXTextField."
         );
+    }
+
+    #[test]
+    fn text_and_editable_number_inputs_prefer_string_ax_value() {
+        use super::prefers_string_ax_value;
+        assert!(prefers_string_ax_value("AXTextField", false));
+        assert!(prefers_string_ax_value("AXTextArea", false));
+        assert!(prefers_string_ax_value("AXSearchField", false));
+        assert!(prefers_string_ax_value("AXComboBox", false));
+        assert!(prefers_string_ax_value("AXIncrementor", true));
+        assert!(!prefers_string_ax_value("AXIncrementor", false));
+        assert!(!prefers_string_ax_value("AXSlider", false));
+        assert!(!prefers_string_ax_value("AXStepper", false));
     }
 }

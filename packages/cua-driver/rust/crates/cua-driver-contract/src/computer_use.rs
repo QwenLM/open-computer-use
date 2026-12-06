@@ -91,7 +91,7 @@ fn tool(
 pub fn tools() -> Vec<ComputerUseTool> {
     let observation = json!({
         "force_full":{"type":"boolean","default":false},
-        "max_text_chars":{"type":"integer","minimum":512,"maximum":1000000,"default":12000},
+        "max_text_chars":{"type":"integer","minimum":512,"maximum":1000000,"default":24000},
         "max_elements":{"type":"integer","minimum":1},
         "max_depth":{"type":"integer","minimum":1},
     });

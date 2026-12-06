@@ -909,17 +909,29 @@ unsafe fn walk_element_contents(
     let actions_read = copy_action_names_with_status(element);
     *complete &= actions_read.complete;
     let native_actions = actions_read.actions;
-    let has_actionable_action = native_actions.iter().any(|action| {
-        mode == WalkMode::Legacy
-            || !matches!(action.as_str(), "AXShowAlternateUI" | "AXShowDefaultUI")
-    });
-
     let visible_title = observation_text(title.as_deref(), mode);
     let visible_description = observation_text(description.as_deref(), mode);
     let visible_value = observation_text(value.as_deref(), mode);
 
     let has_content =
         !visible_title.is_empty() || !visible_description.is_empty() || !visible_value.is_empty();
+    let is_empty_layout_container = mode != WalkMode::Legacy
+        && !has_content
+        && help.is_none()
+        && matches!(
+            role.as_str(),
+            "AXGroup" | "AXScrollArea" | "AXLayoutArea" | "AXUnknown"
+        );
+    let is_empty_web_layout_container = is_empty_layout_container && in_web_content;
+    let has_actionable_action = native_actions.iter().any(|action| {
+        mode == WalkMode::Legacy
+            || (!matches!(action.as_str(), "AXShowAlternateUI" | "AXShowDefaultUI")
+                && !(is_empty_web_layout_container
+                    && super::projection::is_boilerplate_web_action(
+                        action.as_str(),
+                        in_web_content,
+                    )))
+    });
     // Some native controls expose no AX action names but do expose a writable
     // AXValue. Finder's transient inline-rename field is the important case:
     // rendering it without an element_index leaves an agent able to see the
@@ -942,21 +954,22 @@ unsafe fn walk_element_contents(
         .into_iter()
         .filter(|action| {
             mode == WalkMode::Legacy
-                || super::projection::app_action_is_interesting(
-                    action,
-                    &role,
-                    value_settable,
-                    |attribute| {
-                        let scrollbar = copy_element_attr_with_status(element, attribute);
-                        *complete &= scrollbar.complete;
-                        if let Some(scrollbar) = scrollbar.value {
-                            CFRelease(scrollbar as CFTypeRef);
-                            true
-                        } else {
-                            !scrollbar.complete
-                        }
-                    },
-                )
+                || (!super::projection::is_boilerplate_web_action(action, in_web_content)
+                    && super::projection::app_action_is_interesting(
+                        action,
+                        &role,
+                        value_settable,
+                        |attribute| {
+                            let scrollbar = copy_element_attr_with_status(element, attribute);
+                            *complete &= scrollbar.complete;
+                            if let Some(scrollbar) = scrollbar.value {
+                                CFRelease(scrollbar as CFTypeRef);
+                                true
+                            } else {
+                                !scrollbar.complete
+                            }
+                        },
+                    ))
         })
         .collect::<Vec<_>>();
     // A closed submenu can keep its descendants in AXChildren while reporting
@@ -991,7 +1004,14 @@ unsafe fn walk_element_contents(
     } else {
         false
     };
-    let focusable_or_selectable = if mode != WalkMode::Legacy && actions.is_empty() {
+    // Empty unlabeled layout containers (e.g. Electron/Chromium wrapper <div>s)
+    // frequently report AXFocused as settable despite exposing no actions,
+    // label, or selection semantics. Avoid promoting them to addressable nodes
+    // unless currently focused so project_app_nodes can collapse them cleanly.
+    let focusable_or_selectable = if mode != WalkMode::Legacy
+        && actions.is_empty()
+        && !(is_empty_layout_container && focused != Some(true))
+    {
         let focus = is_attribute_settable_with_status(element, "AXFocused");
         *complete &= focus.complete;
         focus.value == Some(true) || selectable

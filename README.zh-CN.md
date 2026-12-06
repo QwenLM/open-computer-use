@@ -14,10 +14,10 @@ TypeScript/Python SDK、持久 JavaScript MCP 服务和 Chrome 扩展，可独�
 
 | 组件                                     | 入口                                                            | 版本   |
 | ---------------------------------------- | --------------------------------------------------------------- | ------ |
-| 原生桌面运行时、CLI 与 MCP               | [cua-driver](packages/cua-driver/README.md)                     | 0.28.0 |
-| TypeScript Computer Use SDK              | [@qwen-code/cua-sdk](packages/cua-driver/typescript/README.md)  | 0.28.0 |
-| Browser Use SDK 与 Native Messaging Host | [@qwen-code/browser-use](packages/browser-use/README.md)        | 0.28.0 |
-| 持久 JavaScript MCP 服务                 | [@qwen-code/node-repl-mcp](packages/node-repl/README.md)        | 0.28.0 |
+| 原生桌面运行时、CLI 与 MCP               | [cua-driver](packages/cua-driver/README.md)                     | 0.29.0 |
+| TypeScript Computer Use SDK              | [@qwen-code/cua-sdk](packages/cua-driver/typescript/README.md)  | 0.29.0 |
+| Browser Use SDK 与 Native Messaging Host | [@qwen-code/browser-use](packages/browser-use/README.md)        | 0.29.0 |
+| 持久 JavaScript MCP 服务                 | [@qwen-code/node-repl-mcp](packages/node-repl/README.md)        | 0.29.0 |
 | Chrome 扩展                              | [@qwen-code/chrome-bridge](packages/chrome-extension/README.md) | 0.26.7 |
 | Python SDK                               | [cua-driver Python](packages/cua-driver/python/README.md)       | 0.20.0 |
 

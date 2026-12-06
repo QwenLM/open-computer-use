@@ -51,6 +51,10 @@ fn text_only(branch: &Branch) -> bool {
         && label_only(&branch.node)
 }
 
+pub(crate) fn is_boilerplate_web_action(action: &str, in_web_content: bool) -> bool {
+    in_web_content && matches!(action, "AXShowMenu" | "AXScrollToVisible")
+}
+
 pub(crate) fn app_action_is_interesting(
     action: &str,
     role: &str,
@@ -321,7 +325,9 @@ pub(crate) fn format_app_body(node: &AXNode) -> String {
         .actions
         .iter()
         .filter(|action| {
-            !matches!(action.as_str(), "AXPress" | "AXPick") && seen_actions.insert(action.as_str())
+            !matches!(action.as_str(), "AXPress" | "AXPick")
+                && !is_boilerplate_web_action(action.as_str(), node.in_web_content)
+                && seen_actions.insert(action.as_str())
         })
         .map(|action| action.strip_prefix("AX").unwrap_or(action))
         .collect::<Vec<_>>();
@@ -330,9 +336,6 @@ pub(crate) fn format_app_body(node: &AXNode) -> String {
             "actions={}",
             serde_json::to_string(&secondary).expect("actions serialize")
         ));
-    }
-    if node.in_web_content {
-        fields.push("in_web_content=true".to_owned());
     }
     fields.join(" ")
 }
@@ -447,6 +450,24 @@ mod tests {
         assert!(text.contains("ShowMenu"));
         assert!(!text.contains("frame=1,2,3,4"));
         assert!(!text.contains("AXPress"));
+
+        // Web content suppresses universal ShowMenu/ScrollToVisible boilerplate
+        // and the per-line in_web_content marker while keeping custom actions.
+        let mut web_btn = self::node("AXButton", "查询", 0, Some(1));
+        web_btn.in_web_content = true;
+        web_btn.actions = vec![
+            "AXPress".into(),
+            "AXShowMenu".into(),
+            "AXScrollToVisible".into(),
+        ];
+        let web_text = format_app_body(&web_btn);
+        assert_eq!(web_text, r#"Button "查询""#);
+
+        web_btn.actions.push("AXCustomWebAction".into());
+        assert_eq!(
+            format_app_body(&web_btn),
+            r#"Button "查询" actions=["CustomWebAction"]"#
+        );
     }
 
     #[test]

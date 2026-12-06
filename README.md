@@ -16,10 +16,10 @@ in [Git history](https://github.com/QwenLM/open-computer-use/tree/f238d1bc85b53b
 
 | Component                                 | Entry point                                                     | Version |
 | ----------------------------------------- | --------------------------------------------------------------- | ------- |
-| Native desktop runtime, CLI and MCP       | [cua-driver](packages/cua-driver/README.md)                     | 0.28.0  |
-| TypeScript Computer Use SDK               | [@qwen-code/cua-sdk](packages/cua-driver/typescript/README.md)  | 0.28.0  |
-| Browser Use SDK and native messaging host | [@qwen-code/browser-use](packages/browser-use/README.md)        | 0.28.0  |
-| Persistent JavaScript MCP server          | [@qwen-code/node-repl-mcp](packages/node-repl/README.md)        | 0.28.0  |
+| Native desktop runtime, CLI and MCP       | [cua-driver](packages/cua-driver/README.md)                     | 0.29.0  |
+| TypeScript Computer Use SDK               | [@qwen-code/cua-sdk](packages/cua-driver/typescript/README.md)  | 0.29.0  |
+| Browser Use SDK and native messaging host | [@qwen-code/browser-use](packages/browser-use/README.md)        | 0.29.0  |
+| Persistent JavaScript MCP server          | [@qwen-code/node-repl-mcp](packages/node-repl/README.md)        | 0.29.0  |
 | Chrome extension                          | [@qwen-code/chrome-bridge](packages/chrome-extension/README.md) | 0.26.7  |
 | Python SDK                                | [cua-driver Python](packages/cua-driver/python/README.md)       | 0.20.0  |
 

@@ -1496,11 +1496,26 @@ pub(super) async fn invoke_app_click(state: Arc<ToolState>, args: Value) -> Tool
     let element_ptr = element.as_ref().map(|element| element.as_ptr());
     let actions = if let Some(pointer) = element_ptr {
         match tokio::task::spawn_blocking(move || unsafe {
-            crate::ax::bindings::copy_action_names_with_status(pointer as AXUIElementRef)
+            let elem = pointer as AXUIElementRef;
+            let _ = crate::ax::bindings::AXUIElementSetMessagingTimeout(elem, 1.0);
+            let mut result = crate::ax::bindings::copy_action_names_with_status(elem);
+            if !result.complete && !result.stale {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                let _ = crate::ax::bindings::AXUIElementSetMessagingTimeout(elem, 1.0);
+                result = crate::ax::bindings::copy_action_names_with_status(elem);
+            }
+            result
         })
         .await
         {
             Ok(actions) if actions.complete => actions.actions,
+            Ok(actions) if actions.stale => {
+                return ToolResult::computer_use_error(
+                    "element_stale",
+                    "app click element is no longer valid in the live UI; getAXState before clicking",
+                    false,
+                )
+            }
             Ok(_) => {
                 return ToolResult::error(
                     "click actions could not be read completely; getState before retrying",
@@ -1517,6 +1532,7 @@ pub(super) async fn invoke_app_click(state: Arc<ToolState>, args: Value) -> Tool
             if let Some(pointer) = element_ptr {
                 match tokio::task::spawn_blocking(move || unsafe {
                     let element = pointer as AXUIElementRef;
+                    let _ = crate::ax::bindings::AXUIElementSetMessagingTimeout(element, 1.0);
                     let role = copy_string_attr(element, "AXRole")?;
                     let libreoffice_text_area = role == "AXTextArea"
                         && apps::bundle_id_for_pid(pid).as_deref()
