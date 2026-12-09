@@ -147,7 +147,9 @@ impl Tool for SetValueTool {
         // Retain out of the cache so a concurrent get_window_state can't free
         // the element mid-action (use-after-free → daemon crash). Guard lives
         // to the end of this method, past the AX write below.
-        let element_guard = match element_cache.get_element_retained(pid, window_id, element_index)
+        let element_guard = match element_cache
+            .get_element_retained_or_refetch(pid, window_id, element_index)
+            .await
         {
             Some(e) => e,
             None => {

@@ -504,7 +504,8 @@ impl Tool for ClickTool {
                      ({sx_shot:.0},{sy_shot:.0}) → screen-point ({sx:.0},{sy:.0}) \
                      (desktop scope; not driver-verified)."
                 ))
-                .with_structured(serde_json::json!({ "path": "cgevent_hid", "verified": false, "effect": "unverifiable" })),
+                .with_structured(serde_json::json!({ "path": "cgevent_hid", "verified": false, "effect": "unverifiable" }))
+                .with_action_record(super::desktop_hid_action_record()),
                 Ok(Err(e)) => ToolResult::error(format!("desktop-scope click failed: {e}")),
                 Err(e) => ToolResult::error(format!("task error: {e}")),
             };
@@ -604,7 +605,10 @@ impl Tool for ClickTool {
             // concurrent get_window_state on the same (pid, window_id) while
             // this click is mid-flight (use-after-free → daemon crash). The
             // guard lives to the end of this method, past the AX action below.
-            let element_guard = match element_cache.get_element_retained(pid, wid, idx) {
+            let element_guard = match element_cache
+                .get_element_retained_or_refetch(pid, wid, idx)
+                .await
+            {
                 Some(e) => e,
                 None => {
                     return ToolResult::error(format!(
@@ -1484,7 +1488,10 @@ pub(super) async fn invoke_app_click(state: Arc<ToolState>, args: Value) -> Tool
     let delivery_mode = super::DeliveryMode::parse(args.opt_str("delivery_mode").as_deref());
     let foreground = delivery_mode.is_foreground();
     let element = if let Some(index) = index {
-        match element_cache.get_element_retained(pid, window_id, index) {
+        match element_cache
+            .get_element_retained_or_refetch(pid, window_id, index)
+            .await
+        {
             Some(element) => Some(element),
             None => {
                 return ToolResult::error("app click element is stale; getState before clicking")
@@ -1592,17 +1599,43 @@ pub(super) async fn invoke_app_click(state: Arc<ToolState>, args: Value) -> Tool
             Ok(frame) => frame,
             Err(error) => return error,
         };
-        let (sx, sy, wx, wy) = if let Some(rect) = element_rect {
-            let Some((x, y)) = app_element_click_point(
-                rect,
-                [
-                    frame.bounds.x,
-                    frame.bounds.y,
-                    frame.bounds.width,
-                    frame.bounds.height,
-                ],
-            ) else {
-                return ToolResult::error("click element has no visible frame in its exact window");
+        let (sx, sy, wx, wy) = if let Some(mut rect) = element_rect {
+            let bounds = [
+                frame.bounds.x,
+                frame.bounds.y,
+                frame.bounds.width,
+                frame.bounds.height,
+            ];
+            let mut click_point = app_element_click_point(rect, bounds);
+            if click_point.is_none()
+                && actions.iter().any(|a| a == "AXScrollToVisible")
+            {
+                if let Some(pointer) = element_ptr {
+                    if let Ok(Some(refreshed)) = tokio::task::spawn_blocking(move || unsafe {
+                        let elem = pointer as AXUIElementRef;
+                        let _ = crate::ax::bindings::AXUIElementSetMessagingTimeout(elem, 0.5);
+                        if crate::ax::bindings::perform_action(elem, "AXScrollToVisible")
+                            == kAXErrorSuccess
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(30));
+                            element_screen_rect(elem)
+                        } else {
+                            None
+                        }
+                    })
+                    .await
+                    {
+                        rect = refreshed;
+                        click_point = app_element_click_point(rect, bounds);
+                    }
+                }
+            }
+            let Some((x, y)) = click_point else {
+                return ToolResult::computer_use_error(
+                    "element_not_visible",
+                    "click element has no visible frame in its exact window; scroll it into view before clicking",
+                    false,
+                );
             };
             (x, y, x - frame.bounds.x, y - frame.bounds.y)
         } else if index.is_none() {

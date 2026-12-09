@@ -52,7 +52,7 @@ struct ObservationWalkBudget {
 impl ObservationWalkBudget {
     fn admit(&mut self) -> bool {
         let started = self.started.get_or_insert_with(Instant::now);
-        self.exhausted |= started.elapsed() >= Duration::from_secs(1);
+        self.exhausted |= started.elapsed() >= Duration::from_secs(5);
         !self.exhausted
     }
 }
@@ -233,6 +233,37 @@ fn role_supports_value_addressing(role: &str) -> bool {
 
 fn is_addressable(actions_present: bool, value_settable: bool, enabled: Option<bool>) -> bool {
     (actions_present || value_settable) && enabled != Some(false)
+}
+
+/// Promote surviving projected app-mode nodes with live `element_ptr` (disabled
+/// buttons that may become enabled mid-cell after `setValue`, `StaticText`/
+/// containers targeted by `scroll(id)` or `click(id)`) into the contiguous
+/// `0..k` `element_index` table so `CachedSnapshot` aligns 1:1 with rendered
+/// `[id]` lines. Keeps window roots and closed-submenu disabled `AXMenuItem`s
+/// excluded.
+fn promote_projected_app_nodes(nodes: &mut [AXNode], mut retain_ptr: impl FnMut(usize)) {
+    let mut old_to_new: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::new();
+    let mut next_index = 0usize;
+    for node in nodes.iter_mut() {
+        if let Some(old_idx) = node.element_index {
+            old_to_new.insert(old_idx, next_index);
+            node.element_index = Some(next_index);
+            next_index += 1;
+        } else if node.element_ptr != 0
+            && !matches!(node.role.as_str(), "AXWindow" | "AXSheet")
+            && !(node.role == "AXMenuItem" && node.enabled == Some(false))
+        {
+            retain_ptr(node.element_ptr);
+            node.element_index = Some(next_index);
+            next_index += 1;
+        }
+    }
+    for node in nodes.iter_mut() {
+        if let Some(parent_idx) = node.parent_element_index {
+            node.parent_element_index = old_to_new.get(&parent_idx).copied();
+        }
+    }
 }
 
 pub struct TreeWalkResult {
@@ -665,6 +696,9 @@ fn walk_tree_with_deadline(
 
     if app_context {
         nodes = super::projection::project_app_nodes(nodes);
+        promote_projected_app_nodes(&mut nodes, |ptr| unsafe {
+            CFRetain(ptr as CFTypeRef);
+        });
         lines = nodes
             .iter()
             .map(|node| {
@@ -690,7 +724,7 @@ fn walk_tree_with_deadline(
 
     if observation_budget.is_some_and(|budget| budget.exhausted) {
         tree_markdown.push_str(
-            "\n⚠️  AX tree truncated by the 1-second observation time budget. \
+            "\n⚠️  AX tree truncated by the 5-second observation time budget. \
              Listed elements remain valid; missing elements were not observed.",
         );
     } else if truncated_flag && deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -815,7 +849,48 @@ unsafe fn walk_element_contents(
     // element, so every descendant must be bounded before any attribute read.
     set_messaging_timeout(element, deadline);
 
-    let role_read = copy_string_attr_with_status(element, "AXRole");
+    let batch = copy_walk_attributes(element);
+    let (
+        role_read,
+        batch_title,
+        batch_value,
+        batch_placeholder,
+        batch_description,
+        batch_identifier,
+        batch_help,
+        batch_enabled,
+        batch_focused,
+        batch_pos,
+        batch_size,
+        batch_value_desc,
+        batch_min_val,
+        batch_max_val,
+        batch_selected,
+        batch_subrole,
+    ) = match batch {
+        Some(attrs) => (
+            attrs.role.into_copied("AXRole"),
+            Some(attrs.title),
+            Some(attrs.value),
+            Some(attrs.placeholder),
+            Some(attrs.description),
+            Some(attrs.identifier),
+            Some(attrs.help),
+            Some(attrs.enabled),
+            Some(attrs.focused),
+            Some(attrs.position),
+            Some(attrs.size),
+            Some(attrs.value_description),
+            Some(attrs.min_value),
+            Some(attrs.max_value),
+            Some(attrs.selected),
+            Some(attrs.subrole),
+        ),
+        None => (
+            copy_string_attr_with_status(element, "AXRole"),
+            None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+        ),
+    };
     if role_read.complete
         && role_read.value.is_none()
         && super::placeholder::is_empty_search_field_leaf(element)
@@ -868,9 +943,31 @@ unsafe fn walk_element_contents(
     // This is critical for Calculator where AXTitle="" but AXDescription="2"
     // (digit buttons). Merging them would produce "2" (quoted) instead of (2)
     // (parens), breaking _find_calc_button which searches for "(2)".
-    let title_read = copy_string_attr_with_status(element, "AXTitle");
+    let title_read = match batch_title {
+        Some(slot) => slot.into_copied("AXTitle"),
+        None => copy_string_attr_with_status(element, "AXTitle"),
+    };
     *complete &= title_read.complete;
-    let title_relation = (mode != WalkMode::Legacy)
+    let may_have_title_ui_element = !matches!(
+        role.as_str(),
+        "AXStaticText"
+            | "AXHeading"
+            | "AXImage"
+            | "AXCell"
+            | "AXRow"
+            | "AXColumn"
+            | "AXTable"
+            | "AXList"
+            | "AXWebArea"
+            | "AXScrollArea"
+            | "AXLayoutArea"
+            | "AXWindow"
+            | "AXMenuBar"
+            | "AXMenu"
+            | "AXMenuItem"
+            | "AXMenuBarItem"
+    );
+    let title_relation = (mode != WalkMode::Legacy && may_have_title_ui_element)
         .then(|| super::app_text::associated_title(element, complete))
         .flatten();
     let title = title_read
@@ -880,7 +977,10 @@ unsafe fn walk_element_contents(
     let title_ui_element = title_relation.map(|(identity, _)| identity);
     // Read AXValue once with enough type information to preserve the existing
     // string-only markdown while also exposing numeric/boolean control state.
-    let copied_value_read = copy_stringish_attr_with_status(element, "AXValue");
+    let copied_value_read = match batch_value {
+        Some(slot) => slot.into_copied("AXValue"),
+        None => copy_stringish_attr_with_status(element, "AXValue"),
+    };
     *complete &= copied_value_read.complete;
     let copied_value = copied_value_read.value;
     let value = copied_value
@@ -893,17 +993,29 @@ unsafe fn walk_element_contents(
     {
         value
     } else {
-        let placeholder = copy_string_attr_with_status(element, "AXPlaceholderValue");
+        let placeholder = match batch_placeholder {
+            Some(slot) => slot.into_copied("AXPlaceholderValue"),
+            None => copy_string_attr_with_status(element, "AXPlaceholderValue"),
+        };
         *complete &= placeholder.complete;
         placeholder.value
     };
-    let description_read = copy_string_attr_with_status(element, "AXDescription");
+    let description_read = match batch_description {
+        Some(slot) => slot.into_copied("AXDescription"),
+        None => copy_string_attr_with_status(element, "AXDescription"),
+    };
     *complete &= description_read.complete;
     let description = description_read.value;
-    let identifier_read = copy_string_attr_with_status(element, "AXIdentifier");
+    let identifier_read = match batch_identifier {
+        Some(slot) => slot.into_copied("AXIdentifier"),
+        None => copy_string_attr_with_status(element, "AXIdentifier"),
+    };
     *complete &= identifier_read.complete;
     let identifier = identifier_read.value;
-    let help_read = copy_string_attr_with_status(element, "AXHelp");
+    let help_read = match batch_help {
+        Some(slot) => slot.into_copied("AXHelp"),
+        None => copy_string_attr_with_status(element, "AXHelp"),
+    };
     *complete &= help_read.complete;
     let help = help_read.value.filter(|h| !h.trim().is_empty());
     let actions_read = copy_action_names_with_status(element);
@@ -923,14 +1035,33 @@ unsafe fn walk_element_contents(
             "AXGroup" | "AXScrollArea" | "AXLayoutArea" | "AXUnknown"
         );
     let is_empty_web_layout_container = is_empty_layout_container && in_web_content;
+    let is_inherited_empty_web_group =
+        is_empty_web_layout_container && role == "AXGroup" && parent_index.is_some();
+    let is_web_display_or_layout = in_web_content
+        && matches!(
+            role.as_str(),
+            "AXStaticText"
+                | "AXHeading"
+                | "AXGroup"
+                | "AXScrollArea"
+                | "AXLayoutArea"
+                | "AXUnknown"
+                | "AXCell"
+                | "AXRow"
+                | "AXColumn"
+                | "AXTable"
+                | "AXList"
+                | "AXImage"
+        );
     let has_actionable_action = native_actions.iter().any(|action| {
         mode == WalkMode::Legacy
             || (!matches!(action.as_str(), "AXShowAlternateUI" | "AXShowDefaultUI")
-                && !(is_empty_web_layout_container
+                && !(is_web_display_or_layout
                     && super::projection::is_boilerplate_web_action(
                         action.as_str(),
                         in_web_content,
-                    )))
+                    ))
+                && !(is_inherited_empty_web_group && action.as_str() == "AXPress"))
     });
     // Some native controls expose no AX action names but do expose a writable
     // AXValue. Finder's transient inline-rename field is the important case:
@@ -955,6 +1086,7 @@ unsafe fn walk_element_contents(
         .filter(|action| {
             mode == WalkMode::Legacy
                 || (!super::projection::is_boilerplate_web_action(action, in_web_content)
+                    && !(is_inherited_empty_web_group && action.as_str() == "AXPress")
                     && super::projection::app_action_is_interesting(
                         action,
                         &role,
@@ -977,14 +1109,20 @@ unsafe fn walk_element_contents(
     // the same native state also causes dispatch to refuse it, and exposing an
     // index for it invites agents to retain an unusable menu target.
     let enabled = if mode != WalkMode::Legacy || !actions.is_empty() || value_settable {
-        let enabled = copy_bool_attr_with_status(element, "AXEnabled");
+        let enabled = match batch_enabled {
+            Some(slot) => slot.into_copied("AXEnabled"),
+            None => copy_bool_attr_with_status(element, "AXEnabled"),
+        };
         *complete &= enabled.complete;
         enabled.value
     } else {
         None
     };
     let focused = if mode != WalkMode::Legacy {
-        let read = copy_bool_attr_with_status(element, "AXFocused");
+        let read = match batch_focused {
+            Some(slot) => slot.into_copied("AXFocused"),
+            None => copy_bool_attr_with_status(element, "AXFocused"),
+        };
         *complete &= read.complete;
         read.value
     } else {
@@ -998,19 +1136,26 @@ unsafe fn walk_element_contents(
         false
     };
     let table_row = if selectable && role != "AXTable" {
-        let subrole = copy_string_attr_with_status(element, "AXSubrole");
+        let subrole = match batch_subrole {
+            Some(slot) => slot.into_copied("AXSubrole"),
+            None => copy_string_attr_with_status(element, "AXSubrole"),
+        };
         *complete &= subrole.complete;
         subrole.value.as_deref() == Some("AXTableRow")
     } else {
         false
     };
-    // Empty unlabeled layout containers (e.g. Electron/Chromium wrapper <div>s)
-    // frequently report AXFocused as settable despite exposing no actions,
+    // Empty unlabeled layout containers and plain web display nodes (e.g.
+    // Electron/Chromium wrapper <div>s, <span> text, headings, images)
+    // frequently report AXFocused as settable despite exposing no real actions,
     // label, or selection semantics. Avoid promoting them to addressable nodes
-    // unless currently focused so project_app_nodes can collapse them cleanly.
+    // unless currently focused so project_app_nodes can deduplicate/collapse cleanly.
+    let suppress_ambient_focusable = is_empty_layout_container
+        || (in_web_content
+            && matches!(role.as_str(), "AXStaticText" | "AXHeading" | "AXImage"));
     let focusable_or_selectable = if mode != WalkMode::Legacy
         && actions.is_empty()
-        && !(is_empty_layout_container && focused != Some(true))
+        && !(suppress_ambient_focusable && focused != Some(true))
     {
         let focus = is_attribute_settable_with_status(element, "AXFocused");
         *complete &= focus.complete;
@@ -1059,19 +1204,34 @@ unsafe fn walk_element_contents(
 
     let element_ptr = element as usize;
     let identity = Some(AXIdentity::retained(element));
-    let frame_read = element_screen_rect_with_status(element);
+    let frame_read = match (batch_pos, batch_size) {
+        (Some(pos), Some(sz)) => WalkAttributes::into_frame(pos, sz),
+        _ => element_screen_rect_with_status(element),
+    };
     *complete &= frame_read.complete;
     let frame = frame_read.value;
     // App projection also needs state on descriptive, disabled display nodes.
     let control_state =
         read_control_state_if_actionable(is_actionable || mode != WalkMode::Legacy, || {
-            let value_description = copy_string_attr_with_status(element, "AXValueDescription");
+            let value_description = match batch_value_desc {
+                Some(slot) => slot.into_copied("AXValueDescription"),
+                None => copy_string_attr_with_status(element, "AXValueDescription"),
+            };
             *complete &= value_description.complete;
-            let min_value = copy_number_attr_with_status(element, "AXMinValue");
+            let min_value = match batch_min_val {
+                Some(slot) => slot.into_copied("AXMinValue"),
+                None => copy_number_attr_with_status(element, "AXMinValue"),
+            };
             *complete &= min_value.complete;
-            let max_value = copy_number_attr_with_status(element, "AXMaxValue");
+            let max_value = match batch_max_val {
+                Some(slot) => slot.into_copied("AXMaxValue"),
+                None => copy_number_attr_with_status(element, "AXMaxValue"),
+            };
             *complete &= max_value.complete;
-            let selected = copy_bool_attr_with_status(element, "AXSelected");
+            let selected = match batch_selected {
+                Some(slot) => slot.into_copied("AXSelected"),
+                None => copy_bool_attr_with_status(element, "AXSelected"),
+            };
             *complete &= selected.complete;
             ControlState {
                 value_state: copied_value
@@ -1093,7 +1253,7 @@ unsafe fn walk_element_contents(
     let rich_text = (mode != WalkMode::Legacy)
         .then(|| super::app_text::read_rich_text(element, &role, value.as_deref()))
         .flatten();
-    let url = (mode != WalkMode::Legacy && role == "AXLink")
+    let url = (mode != WalkMode::Legacy && matches!(role.as_str(), "AXLink" | "AXWebArea"))
         .then(|| super::app_text::element_url(element))
         .flatten();
     let node = if is_actionable {
@@ -1478,7 +1638,7 @@ mod tests {
                 let mut truncated = false;
                 let mut complete = reads_ok;
                 let mut budget = Some(ObservationWalkBudget {
-                    started: Some(Instant::now() - Duration::from_secs(2)),
+                    started: Some(Instant::now() - Duration::from_secs(6)),
                     exhausted: false,
                 });
                 super::super::bindings::reset_incomplete_notes();
@@ -1730,5 +1890,52 @@ mod app_text_tests {
             .unwrap();
         assert_ne!(after.mode, ObservationMode::NoChange);
         assert!(after.text.contains("saved\\n"));
+    }
+
+    #[test]
+    fn promote_projected_app_nodes_retains_disabled_buttons_and_static_text_contiguously() {
+        let mut nodes = vec![
+            AXNode {
+                role: "AXWindow".into(),
+                element_ptr: 1,
+                ..Default::default()
+            },
+            AXNode {
+                role: "AXStaticText".into(),
+                title: Some("Scrollable label".into()),
+                element_ptr: 2,
+                ..Default::default()
+            },
+            AXNode {
+                role: "AXTextArea".into(),
+                element_index: Some(0),
+                element_ptr: 3,
+                ..Default::default()
+            },
+            AXNode {
+                role: "AXButton".into(),
+                title: Some("Send".into()),
+                enabled: Some(false),
+                element_ptr: 4,
+                parent_element_index: Some(0),
+                ..Default::default()
+            },
+            AXNode {
+                role: "AXMenuItem".into(),
+                title: Some("Disabled submenu".into()),
+                enabled: Some(false),
+                element_ptr: 5,
+                ..Default::default()
+            },
+        ];
+        let mut retained = Vec::new();
+        super::promote_projected_app_nodes(&mut nodes, |ptr| retained.push(ptr));
+        assert_eq!(retained, vec![2, 4]);
+        assert_eq!(
+            nodes.iter().map(|n| n.element_index).collect::<Vec<_>>(),
+            vec![None, Some(0), Some(1), Some(2), None]
+        );
+        // Parent index 0 (AXTextArea) shifted to 1 after StaticText took 0.
+        assert_eq!(nodes[3].parent_element_index, Some(1));
     }
 }

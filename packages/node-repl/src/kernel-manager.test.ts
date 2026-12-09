@@ -2314,4 +2314,24 @@ describe('CUA cell delivery lifecycle', () => {
     expect(state.cancelled).toBe(true);
     expect(state.cancelledId).toBe(state.waitId);
   });
+
+  it('deduplicates exact untagged echoes of cua.state text within the same cell only', async () => {
+    const first = await run(`
+      const ax = 'Demo — Main (full)\\n[1] Window "Main"\\n  [2] Button "Save"';
+      nodeRepl.write(ax, { tag: { source: 'cua.state', app: 'demo' } });
+      nodeRepl.write(ax);
+      console.log(ax);
+      nodeRepl.write(ax.slice(0, 12));
+    `);
+    expect(first.status).toBe('ok');
+    expect(texts(first)).toEqual([
+      'Demo — Main (full)\n[1] Window "Main"\n  [2] Button "Save"',
+      'Demo — Main ',
+    ]);
+    const second = await run(`nodeRepl.write(ax);`);
+    expect(second.status).toBe('ok');
+    expect(texts(second)).toEqual([
+      'Demo — Main (full)\n[1] Window "Main"\n  [2] Button "Save"',
+    ]);
+  });
 });

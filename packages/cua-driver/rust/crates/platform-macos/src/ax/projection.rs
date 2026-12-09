@@ -23,6 +23,31 @@ fn protected(node: &AXNode) -> bool {
         || !node.actions.is_empty()
 }
 
+fn same_normalized_text(left: &str, right: &str) -> bool {
+    let mut left_words = left.split_whitespace();
+    let mut right_words = right.split_whitespace();
+    loop {
+        match (left_words.next(), right_words.next()) {
+            (Some(l), Some(r)) if l == r => continue,
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+fn has_renderable_range(node: &AXNode) -> bool {
+    let (Some(min), Some(max)) = (node.min_value, node.max_value) else {
+        return false;
+    };
+    let binary_control = min == 0.0
+        && max == 1.0
+        && matches!(
+            node.role.as_str(),
+            "AXButton" | "AXMenuButton" | "AXCheckBox" | "AXRadioButton"
+        );
+    min.is_finite() && max.is_finite() && max > min && !binary_control
+}
+
 fn label_only(node: &AXNode) -> bool {
     node.enabled != Some(false)
         && node.help.is_none()
@@ -31,8 +56,7 @@ fn label_only(node: &AXNode) -> bool {
         && node.rich_text.is_none()
         && node.url.is_none()
         && node.selected != Some(true)
-        && node.min_value.is_none()
-        && node.max_value.is_none()
+        && !has_renderable_range(node)
         && [
             node.title.as_deref(),
             node.description.as_deref(),
@@ -128,10 +152,12 @@ fn project(branch: Branch) -> Vec<Branch> {
     if merged.len() == 1
         && text_only(&merged[0])
         && merged[0].node.in_web_content == node.in_web_content
-        && node
-            .rich_text
-            .as_ref()
-            .is_some_and(|text| text.text == label(&merged[0].node))
+        && ((!label(&node).is_empty()
+            && same_normalized_text(label(&merged[0].node), label(&node)))
+            || node
+                .rich_text
+                .as_ref()
+                .is_some_and(|text| text.text == label(&merged[0].node)))
     {
         merged.clear();
     }
@@ -178,8 +204,7 @@ fn project(branch: Branch) -> Vec<Branch> {
             .is_some_and(|text| !text.text.is_empty())
         || node.url.is_some()
         || node.selected == Some(true)
-        || node.min_value.is_some()
-        || node.max_value.is_some();
+        || has_renderable_range(&node);
     let layout = matches!(
         node.role.as_str(),
         "AXGroup" | "AXScrollArea" | "AXLayoutArea" | "AXUnknown"
@@ -265,10 +290,13 @@ pub(crate) fn format_app_body(node: &AXNode) -> String {
     let rich_label = rich
         .filter(|text| text.text == raw_label)
         .map(|text| text.markdown.as_str());
-    let linked_label = node
-        .url
-        .as_ref()
-        .map(|url| super::app_text::markdown_link(raw_label, url));
+    let linked_label = (node.role != "AXWebArea")
+        .then(|| {
+            node.url
+                .as_ref()
+                .map(|url| super::app_text::markdown_link(raw_label, url))
+        })
+        .flatten();
     let label = linked_label.as_deref().or(rich_label).unwrap_or(raw_label);
     let quote = |value: &str| serde_json::to_string(value).expect("string serializes");
     let mut fields = vec![
@@ -295,6 +323,18 @@ pub(crate) fn format_app_body(node: &AXNode) -> String {
             value.filter(|value| !value.is_empty() && *value != raw_label && *value != label)
         {
             fields.push(format!("{key}={}", quote(value)));
+        }
+    }
+    if node.role == "AXWebArea" {
+        if let Some(url) = node.url.as_deref().filter(|u| !u.trim().is_empty()) {
+            let trimmed = url.trim();
+            let display_url = if trimmed.chars().count() > 200 {
+                let prefix: String = trimmed.chars().take(200).collect();
+                format!("{prefix}…")
+            } else {
+                trimmed.to_owned()
+            };
+            fields.push(format!("url={}", quote(&display_url)));
         }
     }
     if linked_label.is_some() || rich.is_some_and(|text| text.markdown != text.text) {
@@ -974,5 +1014,48 @@ mod approved_regressions {
         let rendered = format_app_body(&projected[2]);
         assert!(rendered.contains("value=\"0.5\""));
         assert!(rendered.contains("range=0..1"));
+    }
+
+    #[test]
+    fn redundant_button_child_text_and_degenerate_range_groups_collapse() {
+        let mut group = node("AXGroup", "", 1, None);
+        group.in_web_content = true;
+        group.min_value = Some(0.0);
+        group.max_value = Some(0.0);
+
+        let mut btn = node("AXButton", "AI 搜索或提问 (⌘F)", 2, Some(0));
+        btn.in_web_content = true;
+        let mut t1 = node("AXStaticText", "AI", 3, None);
+        t1.in_web_content = true;
+        let mut t2 = node("AXStaticText", "搜索或提问 (⌘F)", 3, None);
+        t2.in_web_content = true;
+
+        let mut btn_extra = node("AXButton", "消息", 2, Some(1));
+        btn_extra.in_web_content = true;
+        let mut badge = node("AXStaticText", "3", 3, None);
+        badge.in_web_content = true;
+
+        let projected = project_app_nodes(vec![
+            node("AXWindow", "DingTalk", 0, None),
+            group,
+            btn,
+            t1,
+            t2,
+            btn_extra,
+            badge,
+        ]);
+        let roles_and_labels: Vec<(&str, &str)> = projected
+            .iter()
+            .map(|n| (n.role.as_str(), super::label(n)))
+            .collect();
+        assert_eq!(
+            roles_and_labels,
+            vec![
+                ("AXWindow", "DingTalk"),
+                ("AXButton", "AI 搜索或提问 (⌘F)"),
+                ("AXButton", "消息"),
+                ("AXStaticText", "3"),
+            ]
+        );
     }
 }

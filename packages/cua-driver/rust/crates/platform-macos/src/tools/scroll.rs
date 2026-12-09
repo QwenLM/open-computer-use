@@ -162,7 +162,8 @@ impl Tool for ScrollTool {
                     "scope": "desktop",
                     "path": "hid",
                     "effect": "unverifiable"
-                })),
+                }))
+                .with_action_record(super::desktop_hid_action_record()),
                 Ok(Err(error)) => ToolResult::error(format!("desktop scroll failed: {error}")),
                 Err(error) => ToolResult::error(format!("desktop scroll task failed: {error}")),
             };
@@ -235,8 +236,17 @@ impl Tool for ScrollTool {
             }
         }
         if electron_background {
-            return electron_reveal_scroll(&self.state, pid, window_id, pre_focus_guard, &args)
-                .await;
+            if let Some(result) = electron_reveal_scroll(
+                &self.state,
+                pid,
+                window_id,
+                pre_focus_guard.as_ref(),
+                &args,
+            )
+            .await
+            {
+                return result;
+            }
         }
         let mut _mutation_lease: Option<super::BackgroundMutationLease> = None;
 
@@ -475,6 +485,18 @@ impl Tool for ScrollTool {
                 }
                 Err(refusal) => return refusal,
             }
+        } else if electron_background {
+            // When reveal_scroll found no off-screen AX child (e.g. already at
+            // container end or virtualized list), fall through to the exact-window
+            // background-gated wheel target at the window center.
+            window_id
+                .and_then(crate::windows::window_bounds_by_id)
+                .map(|bounds| WheelTarget {
+                    screen_x: bounds.x + bounds.width / 2.0,
+                    screen_y: bounds.y + bounds.height / 2.0,
+                    win_local: Some((bounds.width / 2.0, bounds.height / 2.0)),
+                    wid: window_id,
+                })
         } else {
             None
         };
@@ -717,15 +739,15 @@ async fn electron_reveal_scroll(
     state: &ToolState,
     pid: i32,
     window_id: Option<u32>,
-    element: Option<crate::ax::cache::RetainedElement>,
+    element: Option<&crate::ax::cache::RetainedElement>,
     args: &Value,
-) -> ToolResult {
+) -> Option<ToolResult> {
     use cua_driver_core::tool_args::ArgsExt;
     let Some(wid) = window_id else {
-        return reveal_unavailable("an exact window_id is required.");
+        return Some(reveal_unavailable("an exact window_id is required."));
     };
     let Some(bounds) = crate::windows::window_bounds_by_id(wid) else {
-        return reveal_unavailable("the requested window has no live frame.");
+        return Some(reveal_unavailable("the requested window has no live frame."));
     };
     let point = if element.is_none() {
         if let (Some(x), Some(y)) = (args.opt_f64("x"), args.opt_f64("y")) {
@@ -736,7 +758,7 @@ async fn electron_reveal_scroll(
                     refusal
                         .structured_content
                         .get_or_insert_with(|| serde_json::json!({}))["sent"] = false.into();
-                    return refusal;
+                    return Some(refusal);
                 }
             };
             let (sx, sy, _, _) = frame.to_screen(x * ratio, y * ratio);
@@ -760,11 +782,12 @@ async fn electron_reveal_scroll(
     let distance = step as f64 * args.u64_or("amount", 3).clamp(1, 50) as f64;
     let lease = super::acquire_background_mutation(pid).await;
     let direction_for_read = direction.clone();
+    let element_ptr = element.map(|held| held.as_ptr());
     let prepared = tokio::task::spawn_blocking(move || unsafe {
         crate::ax::reveal_scroll::prepare(
             pid,
             wid,
-            element.as_ref().map(|held| held.as_ptr()),
+            element_ptr,
             point,
             window,
             &direction_for_read,
@@ -774,8 +797,15 @@ async fn electron_reveal_scroll(
     .await;
     let target = match prepared {
         Ok(Some(target)) => target,
-        Ok(None) => return reveal_unavailable("no safe content past the selected container's edge was found; observe the window before choosing another action."),
-        Err(error) => return reveal_unavailable(&format!("native target selection failed: {error}")),
+        // No off-screen AX child found (container already at edge, virtualized
+        // list, or nested overflow region): let ScrollTool fall through to the
+        // background-gated CGScrollWheel path instead of aborting the turn.
+        Ok(None) => return None,
+        Err(error) => {
+            return Some(reveal_unavailable(&format!(
+                "native target selection failed: {error}"
+            )))
+        }
     };
     let role = target.container_role.clone();
     let result = tokio::task::spawn_blocking(move || {
@@ -804,7 +834,7 @@ async fn electron_reveal_scroll(
         unsafe { target.dispatch(pid, wid) }.map_err(reveal_unavailable)
     })
     .await;
-    match result {
+    Some(match result {
         Ok(Ok(status)) => {
             let warning = if status == kAXErrorSuccess {
                 "Effect is not verified; observe before another action.".to_owned()
@@ -827,7 +857,7 @@ async fn electron_reveal_scroll(
         .with_structured(serde_json::json!({
             "path": "ax", "sent": true, "verified": false, "effect": "unverifiable"
         })),
-    }
+    })
 }
 
 unsafe fn scroll_native_text_area(

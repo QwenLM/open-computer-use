@@ -227,7 +227,8 @@ impl Tool for DragTool {
                     "scope": "desktop",
                     "path": "hid",
                     "effect": "unverifiable"
-                })),
+                }))
+                .with_action_record(super::desktop_hid_action_record()),
                 Ok(Err(error)) => ToolResult::error(format!("desktop drag failed: {error}")),
                 Err(error) => ToolResult::error(format!("desktop drag task failed: {error}")),
             };

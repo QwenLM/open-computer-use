@@ -114,7 +114,57 @@ export function createCua(runtime, { computer, browserModule } = {}) {
     }
     return args;
   };
-  const point = (value) => typeof value === 'number' ? { element: value } : value;
+  const DIRECTION_ALIASES = { u: 'up', d: 'down', l: 'left', r: 'right' };
+  const normalizeDirection = (dir) => (typeof dir === 'string' ? (DIRECTION_ALIASES[dir.toLowerCase()] ?? dir) : dir);
+  const normalizeScrollInput = (dirOrInput, amount, extra) => {
+    if (typeof dirOrInput === 'string') {
+      return {
+        ...(extra && typeof extra === 'object' ? extra : {}),
+        direction: normalizeDirection(dirOrInput),
+        ...(typeof amount === 'number' ? { amount } : {}),
+      };
+    }
+    if (dirOrInput && typeof dirOrInput === 'object' && typeof dirOrInput.direction === 'string') {
+      const normalized = normalizeDirection(dirOrInput.direction);
+      return normalized === dirOrInput.direction ? dirOrInput : { ...dirOrInput, direction: normalized };
+    }
+    return dirOrInput;
+  };
+  const normalizeHotkey = (keys, rest) => {
+    if (typeof keys === 'string') {
+      const extraStrings = [];
+      let input;
+      for (const item of rest) {
+        if (typeof item === 'string') extraStrings.push(item);
+        else if (input === undefined && item && typeof item === 'object') input = item;
+      }
+      if (extraStrings.length > 0) return { keys: [keys, ...extraStrings], input };
+      if (keys.includes('+')) return { keys: keys.split('+').map((part) => part.trim()).filter(Boolean), input };
+      return { keys: [keys], input };
+    }
+    return { keys, input: rest[0] };
+  };
+  const normalizeObserveInput = (name, input = {}) => {
+    if (!input || typeof input !== 'object') return {};
+    if (name === 'get_screenshot') return input;
+    const { disableDiffing, full, ...rest } = input;
+    if (rest.forceFull === undefined && rest.force_full === undefined && (disableDiffing || full)) {
+      rest.forceFull = true;
+    }
+    return rest;
+  };
+  const point = (value) => {
+    if (typeof value === 'number') return { element: value };
+    if (Array.isArray(value) && value.length === 2 && typeof value[0] === 'number' && typeof value[1] === 'number') {
+      return { x: value[0], y: value[1] };
+    }
+    return value;
+  };
+  const desktopPoint = (value) => (
+    Array.isArray(value) && value.length === 2 && typeof value[0] === 'number' && typeof value[1] === 'number'
+      ? { x: value[0], y: value[1] }
+      : value
+  );
   function guarded(operation, appName, native = true) {
     beginCell();
     const completion = (async () => {
@@ -164,10 +214,11 @@ export function createCua(runtime, { computer, browserModule } = {}) {
   function handle(app, id) {
     if (handles.has(app)) return handles.get(app);
     const observe = (name, input = {}) => guarded(async () => {
-      const emit = input.emit !== false;
-      const args = { ...parameters(input), deliver: emit };
+      const normalized = normalizeObserveInput(name, input);
+      const emit = normalized.emit !== false;
+      const args = { ...parameters(normalized), deliver: emit };
       if (emit && name !== 'get_screenshot' && forceFull.has(id)) args.force_full = true;
-      const result = await app.call(name, args, { ...options(input), readOnly: true });
+      const result = await app.call(name, args, { ...options(normalized), readOnly: true });
       const value = observationValue(name, result);
       await display(result, emit, id);
       if (emit && name !== 'get_screenshot') forceFull.delete(id);
@@ -182,21 +233,32 @@ export function createCua(runtime, { computer, browserModule } = {}) {
       getScreenshot: (input) => observe('get_screenshot', input),
       getAXStateAndScreenshot: (input) => observe('get_ax_state_and_screenshot', input),
       waitFor: (condition, input = {}) => guarded(async () => {
-        const result = await app.call('wait_for', { condition, ...parameters(input) }, { ...options(input), readOnly: true });
+        const normalized = input && typeof input === 'object' && input.timeout !== undefined && input.timeoutMs === undefined && input.timeout_ms === undefined
+          ? Object.fromEntries(Object.entries(input).map(([k, v]) => k === 'timeout' ? ['timeoutMs', v] : [k, v]))
+          : input;
+        const result = await app.call('wait_for', { condition, ...parameters(normalized) }, { ...options(normalized), readOnly: true });
         return { met: result.structured.met, elapsedMs: result.structured.elapsed_ms };
       }),
       click: (target, input) => act('click', point(target), input),
       doubleClick: (target, input) => act('double_click', point(target), input),
       rightClick: (target, input) => act('right_click', point(target), input),
-      scroll: (target, input) => act('scroll', point(target), input),
+      scroll: (target, dirOrInput, amount, extra) => act('scroll', point(target), normalizeScrollInput(dirOrInput, amount, extra)),
       drag: (input) => act('drag', {}, input),
       performSecondaryAction: (element, action, input) => act('perform_secondary_action', { element, action }, input),
-      setValue: (element, value, input) => act('set_value', { element, value }, input),
-      typeText: (text, input) => act('type_text', { text }, input),
+      setValue: (element, value, input) => act('set_value', { element, value: typeof value === 'number' && Number.isFinite(value) ? String(value) : value }, input),
+      typeText: (text, input) => {
+        if (typeof text === 'number' && typeof input === 'string') {
+          return Promise.reject(new ComputerUseError('typeText(text) types at the focused caret; use setValue(id, text) or click(id) then typeText(text).', { code: 'invalid_arguments' }));
+        }
+        return act('type_text', { text }, input);
+      },
       paste: (text, input) => act('paste', { text }, input),
       selectText: (element, text, input) => act('select_text', { element, text }, input),
       pressKey: (key, input) => act('press_key', { key }, input),
-      hotkey: (keys, input) => act('hotkey', { keys }, input),
+      hotkey: (keys, ...rest) => {
+        const normalized = normalizeHotkey(keys, rest);
+        return act('hotkey', { keys: normalized.keys }, normalized.input);
+      },
     });
     handles.set(app, wrapped);
     return wrapped;
@@ -215,14 +277,17 @@ export function createCua(runtime, { computer, browserModule } = {}) {
   }
   const desktop = Object.freeze({
     getScreenshot: (input) => desktopCall('get_screenshot', {}, input),
-    click: (target, input) => desktopCall('click', target, input),
-    doubleClick: (target, input) => desktopCall('double_click', target, input),
-    rightClick: (target, input) => desktopCall('right_click', target, input),
-    scroll: (target, input) => desktopCall('scroll', target, input),
+    click: (target, input) => desktopCall('click', desktopPoint(target), input),
+    doubleClick: (target, input) => desktopCall('double_click', desktopPoint(target), input),
+    rightClick: (target, input) => desktopCall('right_click', desktopPoint(target), input),
+    scroll: (target, dirOrInput, amount, extra) => desktopCall('scroll', desktopPoint(target), normalizeScrollInput(dirOrInput, amount, extra)),
     drag: (input) => desktopCall('drag', {}, input),
     typeText: (text, input) => desktopCall('type_text', { text }, input),
     pressKey: (key, input) => desktopCall('press_key', { key }, input),
-    hotkey: (keys, input) => desktopCall('hotkey', { keys }, input),
+    hotkey: (keys, ...rest) => {
+      const normalized = normalizeHotkey(keys, rest);
+      return desktopCall('hotkey', { keys: normalized.keys }, normalized.input);
+    },
     keyDown: (key, input) => desktopCall('key_down', { key }, input),
     keyUp: (key, input) => desktopCall('key_up', { key }, input),
   });
@@ -257,8 +322,9 @@ export function createCua(runtime, { computer, browserModule } = {}) {
       const emit = input.emit !== false;
       const id = aliases.get(selector);
       const needsFull = emit && (id ? forceFull.has(id) : forceFull.size > 0);
+      const explicitFull = input.forceFull ?? (input.disableDiffing ? true : undefined) ?? (input.full ? true : undefined);
       const { app, initial } = await (await connected()).getApp(selector, {
-        ...options(input), deliver: emit, forceFull: needsFull || input.forceFull,
+        ...options(input), deliver: emit, forceFull: needsFull || explicitFull,
         maxTextChars: input.maxTextChars, maxElements: input.maxElements, maxDepth: input.maxDepth,
       });
       const canonical = initial.structured.app;
