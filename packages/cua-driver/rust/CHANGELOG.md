@@ -1,3 +1,12 @@
+# 0.30.0 (unreleased)
+
+- Batch macOS AX tree-walk attribute reads via `AXUIElementCopyMultipleAttributeValues` (16 scalar/geometry attributes per Mach IPC round-trip with per-attribute fallback), skip unnecessary `AXTitleUIElement` lookups, extract `WebArea` URLs, and raise `ObservationWalkBudget` from `1s` to `5s`.
+- Improve post-action settling and diff reliability in `cua-driver-core`: record `last_action` after action completion, re-poll up to 3 times (`150/250/350ms`) when the first post-action observation returns `no_change` or `capture_incomplete`, preserve screenshot/binding state across transient missing lineage, clear `delivered_revision` on `element_outside_target_window`, compact diff `REMOVED` sections into ID range summaries, and spill truncated inline AX trees to a temp file path in the footer.
+- Eliminate false desktop `delivery evidence unavailable` advisories by attaching `desktop_hid_action_record()` to macOS desktop HID actions and recognizing proven `MacosCgEventPid` delivery; improve deep Web ancestry resolution (`MAX_ANCESTRY_DEPTH = 128`), modal `AXSheet` root tracking, and element-cache refetch recovery (`get_element_retained_or_refetch`).
+- Improve `@qwen-code/cua-sdk` and `@qwen-code/node-repl-mcp` ergonomics: support `disableDiffing`/`full` aliases, `[x, y]` coordinate tuples, variadic/`+` `hotkey`, and positional `scroll` in `runtime.js`/`runtime.d.ts`; ship structured TypeScript `## API` runtime documentation; and deduplicate exact untagged `nodeRepl.write`/`console` echoes of `cua.state` text within the same cell in `kernel.mjs`.
+
+See [design notes](../../../docs/design/r2-driver-sdk-ergonomics.md) and [release preparation history](../../../docs/histories/2026-12-09-release-0.30.0-preparation.md).
+
 # 0.29.0 (unreleased)
 
 - Filter boilerplate Web actions (`AXShowMenu`, `AXScrollToVisible`) and per-line `in_web_content=true` text from rendered AX snapshots while preserving `AXNode.in_web_content`; collapse empty unlabeled Web layout containers and stop probing `AXFocused` settability on unfocused empty layout wrappers.
