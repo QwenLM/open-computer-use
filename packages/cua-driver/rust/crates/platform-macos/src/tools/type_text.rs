@@ -1152,21 +1152,31 @@ fn type_app_text(
         })?;
     let _release = Release(target);
     let role = unsafe { copy_string_attr(target, "AXRole") }.unwrap_or_default();
+    let in_web_area = target_in_web_area(pid, Some((target as usize, None)), Some(window));
+    let is_editable_incrementor = role == "AXIncrementor"
+        && (in_web_area || unsafe { super::select_text::read_range(target) }.is_some());
     if !matches!(
         role.as_str(),
         "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox"
-    ) {
+    ) && !is_editable_incrementor
+    {
         anyhow::bail!("no_focused_text_input: focused role {role} is not a text input");
     }
     let before = unsafe { copy_string_attr(target, "AXValue") };
-    let settable = app_text_allows_ax(text, synthesize_only)
+    // Inside web content (Chromium / Electron / WebKit), AXSelectedText writes
+    // frequently bypass framework input handlers or revert on readback. Route
+    // web text entry directly through CGEvent Unicode keystrokes, matching
+    // native interactive typing behavior.
+    let settable = !in_web_area
+        && app_text_allows_ax(text, synthesize_only)
         && !(text.is_ascii() && matches!(policy, BackgroundKeyboardPolicy::SemanticOnly(_)))
         && unsafe { crate::ax::bindings::is_attribute_settable(target, "AXSelectedText") };
     let range = settable
         .then(|| unsafe { super::select_text::read_range(target) })
         .flatten();
-    let use_keys =
-        synthesize_only || (text.is_ascii() && (!settable || before.is_none() || range.is_none()));
+    let use_keys = synthesize_only
+        || in_web_area
+        || (text.is_ascii() && (!settable || before.is_none() || range.is_none()));
     let (path, verified) = if use_keys {
         if let BackgroundKeyboardPolicy::SemanticOnly(refusal) = policy {
             return Ok(TypeTextDelivery::Refused(refusal.clone()));
@@ -1219,7 +1229,16 @@ fn type_app_text(
         if status != kAXErrorSuccess {
             anyhow::bail!("write_not_applied: Unicode insertion returned AX error {status}; observe before retrying");
         }
-        let after = unsafe { copy_string_attr(target, "AXValue") };
+        let mut after = unsafe { copy_string_attr(target, "AXValue") };
+        if after.as_deref() != Some(expected.as_str()) {
+            for _ in 0..5 {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                after = unsafe { copy_string_attr(target, "AXValue") };
+                if after.as_deref() == Some(expected.as_str()) {
+                    break;
+                }
+            }
+        }
         if after.as_deref() != Some(expected.as_str()) {
             anyhow::bail!("write_not_applied: Unicode insertion did not match value readback; observe before retrying");
         }

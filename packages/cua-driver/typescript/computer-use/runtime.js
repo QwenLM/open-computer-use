@@ -257,7 +257,10 @@ export function createCua(runtime, { computer, browserModule } = {}) {
       const emit = input.emit !== false;
       const id = aliases.get(selector);
       const needsFull = emit && (id ? forceFull.has(id) : forceFull.size > 0);
-      const { app, initial } = await (await connected()).getApp(selector, { ...options(input), deliver: emit, ...(needsFull ? { forceFull: true } : {}) });
+      const { app, initial } = await (await connected()).getApp(selector, {
+        ...options(input), deliver: emit, forceFull: needsFull || input.forceFull,
+        maxTextChars: input.maxTextChars, maxElements: input.maxElements, maxDepth: input.maxDepth,
+      });
       const canonical = initial.structured.app;
       aliases.set(selector, canonical);
       await display(initial, emit, canonical);

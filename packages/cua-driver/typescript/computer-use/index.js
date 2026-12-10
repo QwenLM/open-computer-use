@@ -556,11 +556,11 @@ export class ComputerUse {
     return this.appCall('get_state', {}, { ...options, readOnly: true });
   }
 
-  async getApp(selector, options = {}) {
-    const initial = await this.appCall('get_app', { app: selector,
-      ...(options.deliver === undefined ? {} : { deliver: options.deliver }),
-      ...(options.forceFull === undefined ? {} : { force_full: options.forceFull }),
-    }, options);
+  async getApp(selector, { signal, deliver, forceFull, maxTextChars, maxElements, maxDepth } = {}) {
+    const initial = await this.appCall('get_app', {
+      app: selector, deliver, force_full: forceFull, max_text_chars: maxTextChars,
+      max_elements: maxElements, max_depth: maxDepth,
+    }, { signal });
     const id = initial.structured.app;
     if (!this.#apps.has(id)) {
       this.#apps.set(id, new ComputerUseApp(this, id, initial.structured.name));

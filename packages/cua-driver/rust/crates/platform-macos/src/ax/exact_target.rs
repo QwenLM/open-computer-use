@@ -45,18 +45,18 @@ unsafe fn element_window_id_before(
     element: AXUIElementRef,
     deadline: Option<Instant>,
 ) -> Option<u32> {
-    let _ = AXUIElementSetMessagingTimeout(element, 0.1);
+    let _ = AXUIElementSetMessagingTimeout(element, 0.5);
     let mut current: AXUIElementRef = element;
     let mut owned = false;
     for _ in 0..MAX_ANCESTRY_DEPTH {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             break;
         }
-        let timeout = deadline.map_or(0.1, |deadline| {
+        let timeout = deadline.map_or(0.5, |deadline| {
             deadline
                 .saturating_duration_since(Instant::now())
                 .as_secs_f32()
-                .clamp(0.001, 0.025)
+                .clamp(0.001, 0.05)
         });
         let _ = AXUIElementSetMessagingTimeout(current, timeout);
         match copy_string_attr(current, "AXRole").as_deref() {
@@ -404,6 +404,22 @@ fn attached_sheet_record(
     })
 }
 
+/// Read `AXMinimized`, treating an on-screen dialog/sheet that explicitly does
+/// not support `AXMinimized` (`complete && value.is_none()`) as not minimized.
+/// Any timeout or AX error (`!complete`) stays `None` (fail closed).
+unsafe fn window_minimized_state(window: AXUIElementRef, window_id: u32) -> Option<bool> {
+    let read = copy_bool_attr_with_status(window, "AXMinimized");
+    if read.value.is_some() {
+        return read.value;
+    }
+    if read.complete
+        && crate::windows::window_info_by_id(window_id).is_some_and(|info| info.is_on_screen)
+    {
+        return Some(false);
+    }
+    None
+}
+
 /// Map fresh AXWindows, proven sheets, and an exactly recovered remote window.
 /// An unmapped window or incomplete attachment discovery cannot unlock input.
 unsafe fn ax_window_records(
@@ -418,11 +434,30 @@ unsafe fn ax_window_records(
         .filter_map(|&window| {
             ax_get_window_id(window).map(|window_id| AxWindowRecord {
                 window_id,
-                minimized: copy_bool_attr(window, "AXMinimized"),
+                minimized: window_minimized_state(window, window_id),
             })
         })
         .collect();
     let all_windows_mapped = records.len() == windows.len();
+    if !records
+        .iter()
+        .any(|record| record.window_id == target_window_id)
+    {
+        for attribute in ["AXFocusedWindow", "AXMainWindow"] {
+            if let Some(window) = copy_element_attr(app, attribute) {
+                let _ = AXUIElementSetMessagingTimeout(window, 0.5);
+                if ax_get_window_id(window) == Some(target_window_id) {
+                    records.push(AxWindowRecord {
+                        window_id: target_window_id,
+                        minimized: window_minimized_state(window, target_window_id),
+                    });
+                    CFRelease(window as CFTypeRef);
+                    break;
+                }
+                CFRelease(window as CFTypeRef);
+            }
+        }
+    }
     if windows_read.complete
         && !records
             .iter()
@@ -450,10 +485,10 @@ unsafe fn ax_window_records(
                     .any(|record| record.window_id == target_window_id)
             {
                 if let Some(window) = copy_remote_window_for_id(pid, target_window_id, None) {
-                    let _ = AXUIElementSetMessagingTimeout(window, 0.1);
+                    let _ = AXUIElementSetMessagingTimeout(window, 0.5);
                     records.push(AxWindowRecord {
                         window_id: target_window_id,
-                        minimized: copy_bool_attr(window, "AXMinimized"),
+                        minimized: window_minimized_state(window, target_window_id),
                     });
                     CFRelease(window as CFTypeRef);
                 }
@@ -522,10 +557,11 @@ pub fn gather_background_facts(
                 element_ptr.map(|_| ElementAncestry::Unproven),
             )
         } else {
-            let _ = AXUIElementSetMessagingTimeout(app, 0.1);
+            let _ = AXUIElementSetMessagingTimeout(app, 1.0);
             // Electron/Chromium apps may need per-process-lifetime enablement
             // before their AX windows and subtrees are materialized.
             super::enablement::ensure_chromium_ax_enabled(pid, app, None);
+            let _ = AXUIElementSetMessagingTimeout(app, 1.0);
             let records = ax_window_records(app, pid, window_id);
             let app_hidden = copy_bool_attr(app, "AXHidden");
             let element = element_ptr.map(|ptr| match element_window_id(ptr as AXUIElementRef) {

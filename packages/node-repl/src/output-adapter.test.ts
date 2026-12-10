@@ -568,4 +568,26 @@ describe('convertOutcomeToMcpResult', () => {
     expect(textOf(result).includes('[image metadata] 2')).toBe(true);
     expect(dropped.sort()).toEqual(['0', 'invalid']);
   });
+
+  it('deduplicates redundant untagged write echoes of an already-emitted observation without dropping its tag', () => {
+    const tag = { source: 'cua.state' as const, app: 'dingtalk' };
+    const largeState = 'Full accessibility state:\n' + '[1] Button "Submit"\n'.repeat(1200);
+    let dropped: string[] = [];
+    const result = convertOutcomeToMcpResult(
+      outcome({
+        status: 'ok',
+        events: [
+          { type: 'text', kind: 'write', text: largeState, tag },
+          { type: 'image', data: PNG_BASE64, mimeType: 'image/png', tag },
+          { type: 'text', kind: 'write', text: largeState },
+        ],
+      }),
+      (tags) => {
+        dropped = tags.map((t) => t.app);
+      },
+    );
+    const text = textOf(result);
+    expect(text.split('Full accessibility state:').length - 1).toBe(1);
+    expect(dropped).toEqual([]);
+  });
 });

@@ -34,13 +34,14 @@ describe('prepareNodeReplCell', () => {
     expect(prepared.source).toContain('next;');
   });
 
-  it('carries a previous binding with its declaration kind so conflicts are native', async () => {
+  it('allows top-level redeclaration across cells while preserving rollback snapshot', async () => {
     const prepared = await prepareNodeReplCell('const value = 2;', {
       previousBindings: [{ name: 'value', kind: 'const' }],
       cellId: 'cell-2',
     });
-    expect(prepared.source).toMatch(/const value = .*previous/);
+    expect(prepared.source).not.toMatch(/const value = .*previous/);
     expect(prepared.source).toContain('["value"] =');
+    expect(prepared.source).toContain('get value(){return value;}');
   });
 
   it('keeps generated names distinct from carried bindings', async () => {
@@ -91,7 +92,10 @@ describe('prepareNodeReplCell', () => {
         cellId: 'escaped-redeclaration',
       },
     );
-    expect(redeclared.source).toMatch(/const a = .*previous/);
+    expect(redeclared.source).not.toMatch(/const a = .*previous/);
+    expect(redeclared.bindingExports.map((entry) => entry.bindingName)).toEqual([
+      'a',
+    ]);
   });
 
   it('collects destructuring, function, class, and Unicode names', async () => {
