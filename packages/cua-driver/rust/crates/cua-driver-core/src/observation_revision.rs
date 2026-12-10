@@ -833,18 +833,6 @@ impl ChangeSet {
         for id in added.iter().chain(updated.iter()) {
             add_current_ancestors(*id, &after, &added, &updated, &mut context);
         }
-        for id in &removed {
-            let mut parent = before[id].parent_id;
-            while let Some(parent_id) = parent {
-                if after.contains_key(&parent_id)
-                    && !added.contains(&parent_id)
-                    && !updated.contains(&parent_id)
-                {
-                    context.insert(parent_id);
-                }
-                parent = before.get(&parent_id).and_then(|node| node.parent_id);
-            }
-        }
 
         let affected_at = current
             .nodes
@@ -961,17 +949,39 @@ impl ChangeSet {
             ));
         }
         if !self.removed.is_empty() {
-            sections.push(render_current_section(
-                "REMOVED",
-                '-',
-                &base.nodes,
-                &self.removed,
-                lineage_id,
-                false,
-            ));
+            sections.push(format_removed_id_ranges(&self.removed));
         }
         sections.join("\n")
     }
+}
+
+fn format_removed_id_ranges(removed: &HashSet<u64>) -> String {
+    let mut ids: Vec<u64> = removed.iter().copied().collect();
+    ids.sort_unstable();
+    let mut ranges = Vec::new();
+    let mut iter = ids.into_iter();
+    if let Some(mut start) = iter.next() {
+        let mut end = start;
+        for id in iter {
+            if id == end + 1 {
+                end = id;
+            } else {
+                ranges.push(if start == end {
+                    start.to_string()
+                } else {
+                    format!("{start}-{end}")
+                });
+                start = id;
+                end = id;
+            }
+        }
+        ranges.push(if start == end {
+            start.to_string()
+        } else {
+            format!("{start}-{end}")
+        });
+    }
+    format!("REMOVED: [{}]", ranges.join(", "))
 }
 
 fn node_map<I>(nodes: &[StoredNode<I>]) -> HashMap<u64, &RevisionNode> {

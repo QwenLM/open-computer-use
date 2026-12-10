@@ -46,6 +46,7 @@ pub const kAXValueCGPointType: AXValueType = 1;
 pub const kAXValueCGSizeType: AXValueType = 2;
 pub const kAXValueCGRectType: AXValueType = 3;
 pub const kAXValueCFRangeType: AXValueType = 4;
+pub const kAXValueAXErrorType: AXValueType = 5;
 pub const kAXValueIllegalType: AXValueType = 1_000;
 
 // ── Link to AXUIElement functions ────────────────────────────────────────────
@@ -57,6 +58,12 @@ extern "C" {
         element: AXUIElementRef,
         attribute: CFStringRef,
         value: *mut CFTypeRef,
+    ) -> AXError;
+    pub fn AXUIElementCopyMultipleAttributeValues(
+        element: AXUIElementRef,
+        attributes: CFArrayRef,
+        options: u32,
+        values: *mut CFArrayRef,
     ) -> AXError;
     pub fn AXUIElementCopyAttributeNames(
         element: AXUIElementRef,
@@ -235,6 +242,251 @@ pub unsafe fn is_attribute_settable_with_status(
         value: Some(false),
         complete: attribute_error_is_complete(attr_name, error),
     }
+}
+
+const WALK_ATTR_NAMES: [&str; 16] = [
+    "AXRole",
+    "AXTitle",
+    "AXValue",
+    "AXPlaceholderValue",
+    "AXDescription",
+    "AXIdentifier",
+    "AXHelp",
+    "AXEnabled",
+    "AXFocused",
+    "AXPosition",
+    "AXSize",
+    "AXValueDescription",
+    "AXMinValue",
+    "AXMaxValue",
+    "AXSelected",
+    "AXSubrole",
+];
+
+#[derive(Debug)]
+pub struct BatchSlot<T> {
+    pub value: Option<T>,
+    pub error: Option<AXError>,
+    pub was_null: bool,
+}
+
+impl<T> BatchSlot<T> {
+    pub fn into_copied(self, attr_name: &str) -> CopiedAXAttribute<T> {
+        if let Some(err) = self.error {
+            return CopiedAXAttribute {
+                value: None,
+                complete: attribute_error_is_complete(attr_name, err),
+            };
+        }
+        if self.was_null {
+            return CopiedAXAttribute {
+                value: None,
+                complete: null_value_incomplete(attr_name),
+            };
+        }
+        CopiedAXAttribute {
+            value: self.value,
+            complete: true,
+        }
+    }
+}
+
+/// Batched scalar/geometry attributes fetched in a single
+/// `AXUIElementCopyMultipleAttributeValues` IPC round-trip during tree walks.
+#[derive(Debug)]
+pub struct WalkAttributes {
+    pub role: BatchSlot<String>,
+    pub title: BatchSlot<String>,
+    pub value: BatchSlot<StringishAttrValue>,
+    pub placeholder: BatchSlot<String>,
+    pub description: BatchSlot<String>,
+    pub identifier: BatchSlot<String>,
+    pub help: BatchSlot<String>,
+    pub enabled: BatchSlot<bool>,
+    pub focused: BatchSlot<bool>,
+    pub position: BatchSlot<[f64; 2]>,
+    pub size: BatchSlot<[f64; 2]>,
+    pub value_description: BatchSlot<String>,
+    pub min_value: BatchSlot<f64>,
+    pub max_value: BatchSlot<f64>,
+    pub selected: BatchSlot<bool>,
+    pub subrole: BatchSlot<String>,
+}
+
+impl WalkAttributes {
+    pub fn into_frame(self_pos: BatchSlot<[f64; 2]>, self_size: BatchSlot<[f64; 2]>) -> CopiedAXAttribute<[f64; 4]> {
+        let pos = self_pos.into_copied("AXPosition");
+        if !pos.complete {
+            return CopiedAXAttribute { value: None, complete: false };
+        }
+        let Some([x, y]) = pos.value else {
+            return CopiedAXAttribute { value: None, complete: true };
+        };
+        let sz = self_size.into_copied("AXSize");
+        if !sz.complete {
+            return CopiedAXAttribute { value: None, complete: false };
+        }
+        let Some([w, h]) = sz.value else {
+            return CopiedAXAttribute { value: None, complete: true };
+        };
+        CopiedAXAttribute { value: Some([x, y, w, h]), complete: true }
+    }
+}
+
+unsafe fn decode_slot_error(ptr: CFTypeRef) -> Option<AXError> {
+    if core_foundation::base::CFGetTypeID(ptr) == AXValueGetTypeID()
+        && AXValueGetType(ptr as AXValueRef) == kAXValueAXErrorType
+    {
+        let mut ax_err: AXError = kAXErrorFailure;
+        if AXValueGetValue(ptr as AXValueRef, kAXValueAXErrorType, &mut ax_err as *mut _ as *mut c_void) {
+            return Some(ax_err);
+        }
+        return Some(kAXErrorFailure);
+    }
+    None
+}
+
+unsafe fn decode_string_slot(ptr: CFTypeRef) -> BatchSlot<String> {
+    if ptr.is_null() {
+        return BatchSlot { value: None, error: None, was_null: true };
+    }
+    if let Some(err) = decode_slot_error(ptr) {
+        return BatchSlot { value: None, error: Some(err), was_null: false };
+    }
+    if core_foundation::base::CFGetTypeID(ptr) == CFStr::type_id() {
+        return BatchSlot { value: Some(CFStr::wrap_under_get_rule(ptr as _).to_string()), error: None, was_null: false };
+    }
+    BatchSlot { value: None, error: None, was_null: false }
+}
+
+unsafe fn decode_stringish_slot(ptr: CFTypeRef) -> BatchSlot<StringishAttrValue> {
+    if ptr.is_null() {
+        return BatchSlot { value: None, error: None, was_null: true };
+    }
+    if let Some(err) = decode_slot_error(ptr) {
+        return BatchSlot { value: None, error: Some(err), was_null: false };
+    }
+    BatchSlot { value: coerce_stringish_value(ptr), error: None, was_null: false }
+}
+
+unsafe fn decode_bool_slot(ptr: CFTypeRef) -> BatchSlot<bool> {
+    use core_foundation::boolean::CFBoolean;
+    use core_foundation::number::CFNumber;
+    if ptr.is_null() {
+        return BatchSlot { value: None, error: None, was_null: true };
+    }
+    if let Some(err) = decode_slot_error(ptr) {
+        return BatchSlot { value: None, error: Some(err), was_null: false };
+    }
+    let tid = core_foundation::base::CFGetTypeID(ptr);
+    if tid == CFBoolean::type_id() {
+        let b = CFBoolean::wrap_under_get_rule(ptr as _);
+        return BatchSlot { value: Some(b.into()), error: None, was_null: false };
+    }
+    if tid == CFNumber::type_id() {
+        let n = CFNumber::wrap_under_get_rule(ptr as _);
+        return BatchSlot { value: n.to_f64().map(|f| f != 0.0), error: None, was_null: false };
+    }
+    BatchSlot { value: None, error: None, was_null: false }
+}
+
+unsafe fn decode_number_slot(ptr: CFTypeRef) -> BatchSlot<f64> {
+    use core_foundation::number::CFNumber;
+    if ptr.is_null() {
+        return BatchSlot { value: None, error: None, was_null: true };
+    }
+    if let Some(err) = decode_slot_error(ptr) {
+        return BatchSlot { value: None, error: Some(err), was_null: false };
+    }
+    if core_foundation::base::CFGetTypeID(ptr) == CFNumber::type_id() {
+        let n = CFNumber::wrap_under_get_rule(ptr as _);
+        return BatchSlot { value: n.to_f64(), error: None, was_null: false };
+    }
+    BatchSlot { value: None, error: None, was_null: false }
+}
+
+unsafe fn decode_point_slot(ptr: CFTypeRef) -> BatchSlot<[f64; 2]> {
+    if ptr.is_null() {
+        return BatchSlot { value: None, error: None, was_null: true };
+    }
+    if let Some(err) = decode_slot_error(ptr) {
+        return BatchSlot { value: None, error: Some(err), was_null: false };
+    }
+    if core_foundation::base::CFGetTypeID(ptr) == AXValueGetTypeID()
+        && AXValueGetType(ptr as AXValueRef) == kAXValueCGPointType
+    {
+        let mut pt = CGPointValue { x: 0.0, y: 0.0 };
+        if AXValueGetValue(ptr as AXValueRef, kAXValueCGPointType, &mut pt as *mut _ as *mut c_void) {
+            return BatchSlot { value: Some([pt.x, pt.y]), error: None, was_null: false };
+        }
+        return BatchSlot { value: None, error: None, was_null: true };
+    }
+    BatchSlot { value: None, error: None, was_null: false }
+}
+
+unsafe fn decode_size_slot(ptr: CFTypeRef) -> BatchSlot<[f64; 2]> {
+    if ptr.is_null() {
+        return BatchSlot { value: None, error: None, was_null: true };
+    }
+    if let Some(err) = decode_slot_error(ptr) {
+        return BatchSlot { value: None, error: Some(err), was_null: false };
+    }
+    if core_foundation::base::CFGetTypeID(ptr) == AXValueGetTypeID()
+        && AXValueGetType(ptr as AXValueRef) == kAXValueCGSizeType
+    {
+        let mut sz = CGSizeValue { width: 0.0, height: 0.0 };
+        if AXValueGetValue(ptr as AXValueRef, kAXValueCGSizeType, &mut sz as *mut _ as *mut c_void) {
+            return BatchSlot { value: Some([sz.width, sz.height]), error: None, was_null: false };
+        }
+        return BatchSlot { value: None, error: None, was_null: true };
+    }
+    BatchSlot { value: None, error: None, was_null: false }
+}
+
+pub unsafe fn copy_walk_attributes(element: AXUIElementRef) -> Option<WalkAttributes> {
+    thread_local! {
+        static WALK_ATTRS_ARRAY: CFArray<CFStr> = {
+            let names: Vec<CFStr> = WALK_ATTR_NAMES.iter().map(|s| CFStr::new(s)).collect();
+            CFArray::from_CFTypes(&names)
+        };
+    }
+    let mut values_ref: CFArrayRef = std::ptr::null();
+    let err = WALK_ATTRS_ARRAY.with(|attrs| {
+        AXUIElementCopyMultipleAttributeValues(element, attrs.as_concrete_TypeRef(), 0, &mut values_ref)
+    });
+    if err != kAXErrorSuccess || values_ref.is_null() {
+        if !values_ref.is_null() {
+            CFRelease(values_ref as CFTypeRef);
+        }
+        return None;
+    }
+    if core_foundation::array::CFArrayGetCount(values_ref) != WALK_ATTR_NAMES.len() as isize {
+        CFRelease(values_ref as CFTypeRef);
+        return None;
+    }
+    let at = |idx: isize| -> CFTypeRef {
+        core_foundation::array::CFArrayGetValueAtIndex(values_ref, idx) as CFTypeRef
+    };
+    let result = WalkAttributes {
+        role: decode_string_slot(at(0)),
+        title: decode_string_slot(at(1)),
+        value: decode_stringish_slot(at(2)),
+        placeholder: decode_string_slot(at(3)),
+        description: decode_string_slot(at(4)),
+        identifier: decode_string_slot(at(5)),
+        help: decode_string_slot(at(6)),
+        enabled: decode_bool_slot(at(7)),
+        focused: decode_bool_slot(at(8)),
+        position: decode_point_slot(at(9)),
+        size: decode_size_slot(at(10)),
+        value_description: decode_string_slot(at(11)),
+        min_value: decode_number_slot(at(12)),
+        max_value: decode_number_slot(at(13)),
+        selected: decode_bool_slot(at(14)),
+        subrole: decode_string_slot(at(15)),
+    };
+    CFRelease(values_ref as CFTypeRef);
+    Some(result)
 }
 
 /// Copy a string attribute from an AX element. Returns `None` on any error.

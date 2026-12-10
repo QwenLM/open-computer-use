@@ -198,7 +198,8 @@ impl Tool for HotkeyTool {
                         "scope": "desktop",
                         "path": "hid",
                         "effect": "unverifiable"
-                    })),
+                    }))
+                    .with_action_record(super::desktop_hid_action_record()),
                 Ok(Err(error)) => ToolResult::error(format!("desktop hotkey failed: {error}")),
                 Err(error) => ToolResult::error(format!("desktop hotkey task failed: {error}")),
             };

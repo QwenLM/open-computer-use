@@ -252,3 +252,30 @@ test('explicit operation signals remain bound to cell cancellation and its clean
   assert.equal(effective.aborted, true);
   assert(barriers.length >= 2); // Native terminal and facade delivery bookkeeping.
 });
+
+test('ergonomic aliases: disableDiffing/full, tuple points, variadic hotkey, positional scroll, and docs', async () => {
+  const f = fixture();
+  const app = await f.cua.getApp('Fixture', { disableDiffing: true });
+  assert.deepEqual(f.calls.at(-1), ['get_app', { app: 'Fixture', deliver: true, force_full: true }]);
+  await app.getAXState({ disableDiffing: true });
+  assert.deepEqual(f.calls.at(-1), ['get_ax_state', { app: 'org.fixture', force_full: true, deliver: true }]);
+  await app.getAXStateAndScreenshot({ full: true });
+  assert.deepEqual(f.calls.at(-1), ['get_ax_state_and_screenshot', { app: 'org.fixture', force_full: true, deliver: true }]);
+  await app.click([120, 240]);
+  assert.deepEqual(f.calls.at(-1), ['click', { app: 'org.fixture', x: 120, y: 240 }]);
+  await app.scroll([10, 20], 'd', 5);
+  assert.deepEqual(f.calls.at(-1), ['scroll', { app: 'org.fixture', direction: 'down', amount: 5, x: 10, y: 20 }]);
+  await app.hotkey('CMD', 'A');
+  assert.deepEqual(f.calls.at(-1), ['hotkey', { app: 'org.fixture', keys: ['CMD', 'A'] }]);
+  await app.hotkey('CMD+S');
+  assert.deepEqual(f.calls.at(-1), ['hotkey', { app: 'org.fixture', keys: ['CMD', 'S'] }]);
+  await f.cua.desktop.click([30, 40]);
+  assert.deepEqual(f.calls.at(-1), ['click', { x: 30, y: 40, scope: 'desktop' }]);
+  await f.cua.desktop.hotkey('CMD', 'SHIFT', 'G');
+  assert.deepEqual(f.calls.at(-1), ['hotkey', { keys: ['CMD', 'SHIFT', 'G'], scope: 'desktop' }]);
+  const doc = documentation('darwin');
+  assert.match(doc, /disableDiffing/);
+  assert.match(doc, /forceFull/);
+  assert.doesNotMatch(doc, /maxElements/);
+  assert.doesNotMatch(doc, /maxDepth/);
+});

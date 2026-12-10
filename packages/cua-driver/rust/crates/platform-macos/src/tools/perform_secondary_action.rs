@@ -124,7 +124,10 @@ impl Tool for PerformSecondaryActionTool {
             return ToolResult::error("perform_secondary_action requires a current element_token")
                 .with_structured(json!({ "code": "invalid_element_target" }));
         };
-        let element = match element_cache.get_element_retained(pid, window_id, element_index) {
+        let element = match element_cache
+            .get_element_retained_or_refetch(pid, window_id, element_index)
+            .await
+        {
             Some(element) => element,
             None => {
                 return ToolResult::error(
@@ -147,13 +150,27 @@ impl Tool for PerformSecondaryActionTool {
         };
         let requested_for_dispatch = requested.clone();
         let result = tokio::task::spawn_blocking(move || unsafe {
-            let actions = copy_action_names(element_ptr as AXUIElementRef);
+            let elem = element_ptr as AXUIElementRef;
+            let _ = crate::ax::bindings::AXUIElementSetMessagingTimeout(elem, 1.0);
+            let actions = copy_action_names(elem);
             let action = resolve_advertised_action(&actions, &requested_for_dispatch)
-                .map_err(|reason| (reason, actions))?;
-            let status = perform_action(element_ptr as AXUIElementRef, &action);
-            (status == kAXErrorSuccess)
-                .then_some(action)
-                .ok_or(("native_failure", Vec::new()))
+                .map_err(|reason| (reason.to_string(), actions.clone(), false))?;
+            let status = perform_action(elem, &action);
+            if status == kAXErrorSuccess {
+                Ok(action)
+            } else if status == crate::ax::bindings::kAXErrorInvalidUIElement {
+                Err((
+                    format!("element_stale ({status})"),
+                    actions,
+                    true,
+                ))
+            } else {
+                Err((
+                    format!("native_failure (AXError {status})"),
+                    actions,
+                    false,
+                ))
+            }
         })
         .await;
         match result {
@@ -163,7 +180,12 @@ impl Tool for PerformSecondaryActionTool {
                     "route": "accessibility"
                 }))
                 .with_action_record(action_record(&action)),
-            Ok(Err((reason, actions))) => ToolResult::error(format!(
+            Ok(Err((reason, _, true))) => ToolResult::computer_use_error(
+                "element_stale",
+                format!("secondary action '{requested}' target is no longer valid ({reason}); getAXState before retrying"),
+                false,
+            ),
+            Ok(Err((reason, actions, false))) => ToolResult::error(format!(
                 "secondary action '{requested}' was not performed ({reason}); advertised actions: {}",
                 actions.join(", ")
             ))

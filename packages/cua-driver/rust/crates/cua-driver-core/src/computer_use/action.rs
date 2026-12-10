@@ -211,6 +211,14 @@ pub(super) fn acknowledge(
         }) {
             ("delivered_unverified", None)
         } else if record.is_some_and(|r| {
+            r.transport == ActionTransport::MacosCgEventPid
+                && matches!(
+                    r.actual_delivery,
+                    Some(ActualDelivery::Background | ActualDelivery::Foreground)
+                )
+        }) {
+            ("delivered_unverified", None)
+        } else if record.is_some_and(|r| {
             matches!(
                 r.transport,
                 ActionTransport::MacosCgEventPid
@@ -281,6 +289,18 @@ mod tests {
                 ActualDelivery::Background,
                 "delivered_unverified",
                 false,
+            ),
+            (
+                ActionTransport::MacosCgEventPid,
+                ActualDelivery::Background,
+                "delivered_unverified",
+                false,
+            ),
+            (
+                ActionTransport::MacosCgEventPid,
+                ActualDelivery::Unknown,
+                "delivery_uncertain",
+                true,
             ),
             (
                 ActionTransport::WindowsSendInput,

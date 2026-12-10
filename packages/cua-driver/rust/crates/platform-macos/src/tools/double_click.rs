@@ -122,7 +122,10 @@ impl Tool for DoubleClickTool {
         if let (Some(idx), Some(wid)) = (element_index, window_id) {
             // Retain out of the cache so a concurrent get_window_state can't
             // free the element mid-action (use-after-free → daemon crash).
-            let element_guard = match element_cache.get_element_retained(pid, wid, idx) {
+            let element_guard = match element_cache
+                .get_element_retained_or_refetch(pid, wid, idx)
+                .await
+            {
                 Some(e) => e,
                 None => {
                     return ToolResult::error(format!(

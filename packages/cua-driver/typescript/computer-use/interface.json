@@ -60,7 +60,7 @@
       "read_only": false
     },
     {
-      "description": "Observe AX text without capturing pixels. Uses a diff after the first observation; force_full requests a complete view. Short IDs belong to this app window's current observation.",
+      "description": "Observe AX text without capturing pixels. Uses a compact diff after the first observation. Short IDs belong to this app window's current observation.",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -131,7 +131,7 @@
       "read_only": true
     },
     {
-      "description": "Observe AX text and the current window image together. Uses an AX diff unless force_full is set. If only the screenshot fails, returns AX with a note; take a new screenshot before using coordinates.",
+      "description": "Observe AX text and the current window image together. Uses a compact AX diff after the first observation. If only the screenshot fails, returns AX with a note; take a new screenshot before using coordinates.",
       "input_schema": {
         "additionalProperties": false,
         "properties": {

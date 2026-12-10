@@ -2,11 +2,15 @@
 //! holds weak references; only current tokens and resolved actions keep payloads
 //! alive. Walked pointers transfer their extra CFRetain into CachedSnapshot.
 
-use super::bindings::AXUIElementRef;
-use super::tree::AXNode;
-use core_foundation::base::{CFRelease, CFRetain, CFTypeRef};
+use super::bindings::{
+    kAXErrorInvalidUIElement, AXUIElementCopyAttributeValue, AXUIElementRef,
+};
+use super::tree::{walk_tree_with_context, AXNode, DEFAULT_MAX_DEPTH, DEFAULT_MAX_ELEMENTS};
+use core_foundation::base::{CFRelease, CFRetain, CFTypeRef, TCFType};
+use core_foundation::string::CFString;
 use cua_driver_core::element_cache::ElementCacheCore;
 use cua_driver_core::element_token::{ResolvedElement, SnapshotBinding};
+use std::ptr;
 use std::sync::{Arc, Weak};
 
 /// An extra retain for an action that can outlive its resolved snapshot view.
@@ -39,10 +43,79 @@ pub struct CacheKey {
     pub window_id: u32,
 }
 
+/// Structural identity signature used strictly for dual-unique live AX refetch
+/// when a cached `AXUIElementRef` returns `kAXErrorInvalidUIElement` (-25202).
+/// Deliberately excludes transient value/focus state while requiring exact
+/// role + identifying metadata equality.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElementRefetchSignature {
+    pub role: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub identifier: Option<String>,
+    pub help: Option<String>,
+    pub in_web_content: bool,
+}
+
+impl ElementRefetchSignature {
+    pub fn from_node(node: &AXNode) -> Self {
+        Self {
+            role: node.role.clone(),
+            title: node.title.clone(),
+            description: node.description.clone(),
+            identifier: node.identifier.clone(),
+            help: node.help.clone(),
+            in_web_content: node.in_web_content,
+        }
+    }
+
+    /// Never refetch anonymous unlabeled controls (e.g. unnamed Group/Button).
+    pub fn has_identifying_anchor(&self) -> bool {
+        [
+            self.title.as_deref(),
+            self.description.as_deref(),
+            self.identifier.as_deref(),
+            self.help.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|s| !s.trim().is_empty())
+    }
+}
+
+/// Pure dual-unique refetch selector: succeeds ONLY when the target signature
+/// carries a non-empty anchor, appears exactly once in `old_signatures`, and
+/// appears exactly once in `fresh_signatures`.
+pub fn select_unique_refetch_index(
+    old_signatures: &[ElementRefetchSignature],
+    target_index: usize,
+    fresh_signatures: &[ElementRefetchSignature],
+) -> Option<usize> {
+    let target = old_signatures.get(target_index)?;
+    if !target.has_identifying_anchor() {
+        return None;
+    }
+    if old_signatures.iter().filter(|sig| *sig == target).count() != 1 {
+        return None;
+    }
+    let mut matched: Option<usize> = None;
+    for (idx, sig) in fresh_signatures.iter().enumerate() {
+        if sig == target {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(idx);
+        }
+    }
+    matched
+}
+
 /// Cached snapshot for one (pid, window_id) pair.
 pub struct CachedSnapshot {
     /// element_index → raw AXUIElementRef pointer (retained, as usize for Send).
     pub elements: Vec<usize>,
+    /// Parallel signature table for strict dual-unique stale-pointer refetch.
+    pub signatures: Vec<ElementRefetchSignature>,
 }
 
 impl Drop for CachedSnapshot {
@@ -74,12 +147,16 @@ impl ElementCache {
     }
 
     pub fn prepare(nodes: &[AXNode]) -> Arc<CachedSnapshot> {
-        let elements: Vec<usize> = nodes
-            .iter()
-            .filter(|n| n.element_index.is_some())
-            .map(|n| n.element_ptr)
-            .collect();
-        Arc::new(CachedSnapshot { elements })
+        let mut elements = Vec::new();
+        let mut signatures = Vec::new();
+        for n in nodes.iter().filter(|n| n.element_index.is_some()) {
+            elements.push(n.element_ptr);
+            signatures.push(ElementRefetchSignature::from_node(n));
+        }
+        Arc::new(CachedSnapshot {
+            elements,
+            signatures,
+        })
     }
 
     pub fn publish(&self, pid: i32, window_id: u32, snapshot: Arc<CachedSnapshot>) -> u32 {
@@ -164,6 +241,102 @@ impl BoundElementCache {
             Some(RetainedElement(ptr))
         })
         .flatten()
+    }
+
+    /// Retain from the bound snapshot, and if the cached native `AXUIElementRef`
+    /// is invalidated (`kAXErrorInvalidUIElement` / -25202), perform a read-only
+    /// dual-unique refetch inside the exact same `(pid, window_id)` window without
+    /// modifying the published snapshot or element ID namespace.
+    ///
+    /// If the cached pointer is still alive, or if the element is not uniquely
+    /// identifiable in both the bound snapshot and the live window, returns the
+    /// original `RetainedElement` unchanged (preserving fail-closed semantics).
+    pub async fn get_element_retained_or_refetch(
+        &self,
+        pid: i32,
+        window_id: u32,
+        element_index: usize,
+    ) -> Option<RetainedElement> {
+        let (guard, unique_target_sig) =
+            self.with_snapshot(&CacheKey { pid, window_id }, |s| {
+                let ptr = s.elements.get(element_index).copied()?;
+                if ptr != 0 {
+                    unsafe { CFRetain(ptr as AXUIElementRef as CFTypeRef) };
+                }
+                let unique_sig = s
+                    .signatures
+                    .get(element_index)
+                    .filter(|sig| {
+                        sig.has_identifying_anchor()
+                            && s.signatures.iter().filter(|cand| *cand == *sig).count() == 1
+                    })
+                    .cloned();
+                Some((RetainedElement(ptr), unique_sig))
+            })
+            .flatten()?;
+
+        let Some(target_sig) = unique_target_sig else {
+            return Some(guard);
+        };
+        if guard.as_ptr() == 0 {
+            return Some(guard);
+        }
+
+        tokio::task::spawn_blocking(move || {
+            let role_key = CFString::new("AXRole");
+            let mut val: CFTypeRef = ptr::null();
+            let status = unsafe {
+                AXUIElementCopyAttributeValue(
+                    guard.as_ptr() as AXUIElementRef,
+                    role_key.as_concrete_TypeRef(),
+                    &mut val,
+                )
+            };
+            if !val.is_null() {
+                unsafe { CFRelease(val) };
+            }
+            if status != kAXErrorInvalidUIElement {
+                return guard;
+            }
+            if crate::windows::resolve_window_owner(pid, window_id)
+                != crate::windows::WindowOwner::SamePid
+            {
+                return guard;
+            }
+            // Read-only walk of the exact same window; never publishes to ElementCache
+            // or ObservationLineage so the caller's displayed ID table stays untouched.
+            let walk = walk_tree_with_context(
+                pid,
+                Some(window_id),
+                None,
+                DEFAULT_MAX_ELEMENTS,
+                DEFAULT_MAX_DEPTH,
+                true,
+                None,
+            );
+            let fresh_snapshot = ElementCache::prepare(&walk.nodes);
+            let mut matched_idx: Option<usize> = None;
+            for (idx, sig) in fresh_snapshot.signatures.iter().enumerate() {
+                if *sig == target_sig {
+                    if matched_idx.is_some() {
+                        // Ambiguous in live tree -> fail closed with original stale element.
+                        return guard;
+                    }
+                    matched_idx = Some(idx);
+                }
+            }
+            if let Some(fresh_idx) = matched_idx {
+                if let Some(&fresh_ptr) = fresh_snapshot.elements.get(fresh_idx) {
+                    if fresh_ptr != 0 {
+                        unsafe { CFRetain(fresh_ptr as AXUIElementRef as CFTypeRef) };
+                        return RetainedElement(fresh_ptr);
+                    }
+                }
+            }
+            guard
+        })
+        .await
+        .ok()
     }
 }
 
@@ -338,5 +511,43 @@ mod tests {
         assert!(bound.get_element_retained(721_503, 2, 0).is_none());
         cache.update(721_503, 2, &[]);
         assert!(bound.get_element_retained(721_503, 2, 5).is_none());
+    }
+
+    #[test]
+    fn dual_unique_refetch_requires_anchor_and_uniqueness_in_both_snapshots() {
+        let sig = |role: &str, title: Option<&str>| ElementRefetchSignature {
+            role: role.into(),
+            title: title.map(str::to_owned),
+            description: None,
+            identifier: None,
+            help: None,
+            in_web_content: true,
+        };
+        let old = vec![
+            sig("AXTextField", Some("搜索商品")),
+            sig("AXButton", Some("删除")),
+            sig("AXButton", Some("删除")),
+            sig("AXButton", None),
+        ];
+        // Unique in both old and fresh -> resolves to new shifted index.
+        let fresh_ok = vec![
+            sig("AXButton", Some("导出")),
+            sig("AXTextField", Some("搜索商品")),
+        ];
+        assert_eq!(select_unique_refetch_index(&old, 0, &fresh_ok), Some(1));
+        // Duplicate in old snapshot -> refused even if unique in fresh.
+        let fresh_single_del = vec![sig("AXButton", Some("删除"))];
+        assert_eq!(select_unique_refetch_index(&old, 1, &fresh_single_del), None);
+        // Anonymous control (no anchor) -> always refused.
+        let fresh_anon = vec![sig("AXButton", None)];
+        assert_eq!(select_unique_refetch_index(&old, 3, &fresh_anon), None);
+        // Ambiguous in fresh snapshot -> refused.
+        let fresh_dup = vec![
+            sig("AXTextField", Some("搜索商品")),
+            sig("AXTextField", Some("搜索商品")),
+        ];
+        assert_eq!(select_unique_refetch_index(&old, 0, &fresh_dup), None);
+        // Missing from fresh snapshot -> refused.
+        assert_eq!(select_unique_refetch_index(&old, 0, &fresh_single_del), None);
     }
 }

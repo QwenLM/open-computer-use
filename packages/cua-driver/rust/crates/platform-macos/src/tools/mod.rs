@@ -1426,4 +1426,18 @@ mod recording_start_guard_tests {
     }
 }
 
+pub(super) fn desktop_hid_action_record() -> cua_driver_core::action_record::ActionExecutionRecord {
+    use cua_driver_core::action_record::{
+        ActionEffect, ActionExecutionRecord, ActionTransport, ActualDelivery, RequestedDelivery,
+    };
+    ActionExecutionRecord::builder(
+        ActionEffect::Unverifiable,
+        ActionTransport::MacosCgEventHid,
+        RequestedDelivery::Foreground,
+    )
+    .actual_delivery(ActualDelivery::Foreground)
+    .build()
+    .expect("desktop hid action record is valid")
+}
+
 mod menu_equivalent;

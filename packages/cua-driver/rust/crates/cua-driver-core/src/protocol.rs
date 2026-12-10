@@ -412,7 +412,7 @@ fn computer_use_instructions() -> String {
 
 Prefer client APIs, CLI or files for non-GUI work. This server has no shell.
 
-Use `get_state` then `get_app(app)` for initial AX state. Later `get_app(app)` and `get_ax_state(app)` return diffs; `force_full:true` requests full state. Act with an app and current short `element` ID. Never replay uncertain input automatically: only `retry:safe` permits retry. `wait_for` observes changes without advancing the AX baseline; action waits start before dispatch. Timeout returns met:false.
+Use `get_state` then `get_app(app)` for initial AX state. Later `get_app(app)` and `get_ax_state(app)` return compact diffs. Act with an app and current short `element` ID. Never replay uncertain input automatically: only `retry:safe` permits retry. `wait_for` observes changes without advancing the AX baseline; action waits start before dispatch. Timeout returns met:false.
 
 Request `get_screenshot(app)` before coordinates: window screenshot pixels. Combined capture may return AX with a screenshot-failure note. Explicit desktop work uses `get_screenshot(scope:"desktop")` then input with `scope:"desktop"`, no app, and primary-display screenshot pixels. `key_down/key_up` are desktop-only; release held keys in finally before app input or ordinary chords.
 

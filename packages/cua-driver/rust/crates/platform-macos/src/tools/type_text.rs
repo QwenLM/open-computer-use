@@ -195,6 +195,7 @@ impl Tool for TypeTextTool {
                             "path": "hid",
                             "effect": "unverifiable"
                         }))
+                        .with_action_record(super::desktop_hid_action_record())
                 }
                 Ok(Err(error)) => ToolResult::error(format!("desktop type_text failed: {error}")),
                 Err(error) => ToolResult::error(format!("desktop type_text task failed: {error}")),

@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,6 +13,139 @@ mod action;
 mod wait;
 
 const MAX_MODEL_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Re-encode large PNG screenshots (> 350 KB raw, ~467 KB base64) to JPEG
+/// quality 82 so MCP JSON responses stay well below 1 MiB host limits without
+/// sacrificing native pixel coordinates or UI text legibility.
+const PNG_JPEG_COMPRESSION_THRESHOLD_BYTES: usize = 350 * 1024;
+/// Default inline AX text budget in UTF-8 bytes (~40 KB), keeping inline tool
+/// output safely under 48 KB host truncation thresholds even for CJK-heavy UIs
+/// while spilling the complete snapshot to a session-private file on overflow.
+const DEFAULT_INLINE_TEXT_BYTES: usize = 40 * 1024;
+const MAX_SPILL_FILES_PER_SESSION: usize = 8;
+
+#[derive(Clone, Copy)]
+enum TextBudget {
+    Bytes(usize),
+    Chars(usize),
+}
+
+impl TextBudget {
+    fn measure(self, line: &str) -> usize {
+        match self {
+            Self::Bytes(_) => line.len() + 1,
+            Self::Chars(_) => line.chars().count() + 1,
+        }
+    }
+
+    fn limit(self) -> usize {
+        match self {
+            Self::Bytes(n) | Self::Chars(n) => n,
+        }
+    }
+}
+
+struct SpillRing {
+    dir: PathBuf,
+    next_seq: u64,
+    files: VecDeque<PathBuf>,
+}
+
+impl SpillRing {
+    fn new(session_id: &str) -> std::io::Result<Self> {
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for b in session_id.as_bytes() {
+            hash ^= *b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "cua-ax-{}-{hash:016x}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(Self {
+            dir,
+            next_seq: 0,
+            files: VecDeque::new(),
+        })
+    }
+
+    fn write(&mut self, content: &str) -> std::io::Result<PathBuf> {
+        self.next_seq += 1;
+        let path = self.dir.join(format!("ax-{:04}.txt", self.next_seq));
+        std::fs::write(&path, content)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        self.files.push_back(path.clone());
+        while self.files.len() > MAX_SPILL_FILES_PER_SESSION {
+            if let Some(old) = self.files.pop_front() {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+        Ok(path)
+    }
+}
+
+impl Drop for SpillRing {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn compress_large_png_images(result: &mut ToolResult) -> Result<(), ToolResult> {
+    for part in &mut result.content {
+        if let Content::Image {
+            data, mime_type, ..
+        } = part
+        {
+            if mime_type == "image/png"
+                && data.len() >= PNG_JPEG_COMPRESSION_THRESHOLD_BYTES.div_ceil(3) * 4
+            {
+                let png = match BASE64.decode(data.as_bytes()) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        return Err(error("screenshot_unavailable", e.to_string(), false));
+                    }
+                };
+                if png.len() <= PNG_JPEG_COMPRESSION_THRESHOLD_BYTES {
+                    continue;
+                }
+                match crate::image_utils::png_bytes_to_jpeg(&png, 82) {
+                    Ok(jpeg) => {
+                        if jpeg.len() > MAX_MODEL_IMAGE_BYTES {
+                            return Err(error(
+                                "screenshot_unavailable",
+                                "Image exceeds the model image budget.",
+                                false,
+                            ));
+                        }
+                        if jpeg.len() < png.len() || png.len() > MAX_MODEL_IMAGE_BYTES {
+                            *data = BASE64.encode(jpeg);
+                            *mime_type = "image/jpeg".into();
+                            if let Some(metadata) = &mut result.structured_content {
+                                metadata["screenshot_mime_type"] = json!("image/jpeg");
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if png.len() > MAX_MODEL_IMAGE_BYTES {
+                            return Err(error("screenshot_unavailable", e.to_string(), false));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 pub(crate) struct Entry(ToolDef);
 
@@ -49,6 +183,7 @@ pub(crate) struct ComputerUseRuntime {
     apps: Mutex<HashMap<(DispatchSessionIdentity, String), Arc<tokio::sync::Mutex<AppState>>>>,
     desktops:
         Mutex<HashMap<DispatchSessionIdentity, Arc<tokio::sync::Mutex<Option<DesktopFrame>>>>>,
+    spills: Mutex<HashMap<String, SpillRing>>,
 }
 
 #[derive(Clone, Copy)]
@@ -495,9 +630,14 @@ impl AppState {
         })
     }
 
+    #[cfg(test)]
     fn render(&mut self, raw: &str, budget: usize) -> (String, bool) {
-        let mut lines = Vec::new();
-        let mut chars = 0;
+        let (text, overflow) = self.render_with_budget(raw, TextBudget::Chars(budget));
+        (text, overflow.is_some())
+    }
+
+    fn render_with_budget(&mut self, raw: &str, budget: TextBudget) -> (String, Option<String>) {
+        let mut all_lines = Vec::new();
         for line in raw.lines() {
             let start = line.find('[').filter(|start| {
                 line[..*start]
@@ -521,21 +661,45 @@ impl AppState {
             } else {
                 line.to_owned()
             };
-            let line_chars = rendered.chars().count() + 1;
-            if chars + line_chars > budget.saturating_sub(100) {
-                lines.push(
-                    "Text truncated. Request force_full:true with a larger max_text_chars.".into(),
-                );
-                return (lines.join("\n"), true);
-            }
-            chars += line_chars;
-            lines.push(rendered);
+            all_lines.push(rendered);
         }
-        (lines.join("\n"), false)
+
+        let reserve = 220;
+        let cap = budget.limit().saturating_sub(reserve);
+        let mut used = 0usize;
+        let mut prefix_len = 0usize;
+        let mut truncated = false;
+        for line in &all_lines {
+            let cost = budget.measure(line);
+            if used + cost > cap {
+                truncated = true;
+                break;
+            }
+            used += cost;
+            prefix_len += 1;
+        }
+        if !truncated {
+            return (all_lines.join("\n"), None);
+        }
+        let full = all_lines.join("\n");
+        let prefix = all_lines[..prefix_len].join("\n");
+        (prefix, Some(full))
     }
 }
 
 impl ComputerUseRuntime {
+    fn spill_full_ax(&self, session_id: &str, content: &str) -> Option<PathBuf> {
+        let mut guard = self.spills.lock().unwrap();
+        let ring = match guard.entry(session_id.to_owned()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let created = SpillRing::new(session_id).ok()?;
+                entry.insert(created)
+            }
+        };
+        ring.write(content).ok()
+    }
+
     pub(crate) fn clear_session(&self, session: &str) {
         self.waits.clear_session(session);
         self.apps
@@ -545,6 +709,7 @@ impl ComputerUseRuntime {
         self.desktops.lock().unwrap().retain(|owner, _| {
             owner.session_id != session && owner.transport_session_id != session
         });
+        self.spills.lock().unwrap().remove(session);
     }
 
     pub(crate) async fn invoke(
@@ -651,26 +816,99 @@ impl ComputerUseRuntime {
             })?;
         if name == "get_state" {
             let inventory = checked(call("list_windows", json!({})).await, false)?;
-            let windows = inventory.structured_content.as_ref()
-                .and_then(|value| value["windows"].as_array()).into_iter().flatten()
+            let raw_apps = apps.as_array().into_iter().flatten().collect::<Vec<_>>();
+            let raw_windows = inventory
+                .structured_content
+                .as_ref()
+                .and_then(|value| value["windows"].as_array())
+                .into_iter()
+                .flatten()
                 .filter_map(|window| {
-                    let app = apps.as_array().into_iter().flatten()
+                    let app = raw_apps
+                        .iter()
                         .find(|app| app["pid"] == window["pid"])
-                        .map(identity);
+                        .map(|app| identity(app));
                     let title = window["title"].as_str().unwrap_or("");
                     if app.is_none() && title.is_empty() {
                         return None;
                     }
-                    Some(json!({"app":app,"title":window["title"],"minimized":window["minimized"]}))
-                }).collect::<Vec<_>>();
-            let apps = apps
-                .as_array()
+                    Some((app, title.to_owned(), window["minimized"].clone()))
+                })
+                .collect::<Vec<_>>();
+            let titled_apps: HashSet<String> = raw_windows
+                .iter()
+                .filter(|(_, title, _)| !title.trim().is_empty())
+                .filter_map(|(app, _, _)| app.clone())
+                .collect();
+            let mut kept_app_ids = HashSet::new();
+            let apps = raw_apps
                 .into_iter()
-                .flatten()
+                .filter(|app| {
+                    let id = identity(app);
+                    if titled_apps.contains(&id) {
+                        return true;
+                    }
+                    let running = app["running"] == true;
+                    let bundle = app["bundle_id"].as_str().unwrap_or("");
+                    if running && bundle == "com.apple.finder" {
+                        return true;
+                    }
+                    let launch = app["launch_path"].as_str().unwrap_or("");
+                    let is_sys_lib = launch.starts_with("/System/Library/")
+                        || id.starts_with("/System/Library/");
+                    if is_sys_lib {
+                        return false;
+                    }
+                    let is_sys_app = launch.starts_with("/System/Applications/")
+                        || id.starts_with("/System/Applications/");
+                    if !running && is_sys_app {
+                        return false;
+                    }
+                    if running {
+                        let is_cli = launch.starts_with("/usr/")
+                            || launch.starts_with("/opt/")
+                            || launch.starts_with("/bin/")
+                            || launch.starts_with("/sbin/")
+                            || id.starts_with("/usr/")
+                            || id.starts_with("/opt/")
+                            || id.starts_with("/bin/")
+                            || id.starts_with("/sbin/");
+                        if is_cli
+                            || app["name"].as_str().is_some_and(|n| {
+                                matches!(n, "Cua Driver" | "node" | "WPS Office Service")
+                            })
+                        {
+                            return false;
+                        }
+                    }
+                    true
+                })
                 .map(|app| {
+                    let id = identity(app);
+                    kept_app_ids.insert(id.clone());
                     json!({
-                        "id":identity(app),"displayName":app["name"],"isRunning":app["running"],
+                        "id": id,
+                        "displayName": app["name"],
+                        "isRunning": app["running"],
                     })
+                })
+                .collect::<Vec<_>>();
+            let mut seen_empty_window_app = HashSet::new();
+            let windows = raw_windows
+                .into_iter()
+                .filter(|(app, title, _)| {
+                    if !title.trim().is_empty() {
+                        return true;
+                    }
+                    let Some(app_id) = app.as_ref() else {
+                        return false;
+                    };
+                    !titled_apps.contains(app_id)
+                        && kept_app_ids.contains(app_id)
+                        && seen_empty_window_app.insert(app_id.clone())
+                })
+                .map(|(app, title, minimized)| {
+                    json!({"app": app, "title": title, "minimized": minimized})
                 })
                 .collect::<Vec<_>>();
             let inventory = json!({"apps":apps,"windows":windows});
@@ -691,6 +929,7 @@ impl ComputerUseRuntime {
                 false,
             )
         })?;
+        let owner_session_id = owner.session_id.clone();
         let state = self
             .apps
             .lock()
@@ -699,6 +938,7 @@ impl ComputerUseRuntime {
             .or_default()
             .clone();
         let mut state = state.lock().await;
+        let mut launched = false;
         if app["running"] == false || app["pid"].as_u64().unwrap_or(0) == 0 {
             state.invalidate();
             if name != "get_app" {
@@ -719,6 +959,7 @@ impl ComputerUseRuntime {
                 input = json!({"name":app["name"], "launch_path":launch});
             }
             checked(call("launch_app", input).await, true)?;
+            launched = true;
             let apps = checked(call("list_apps", json!({"running_only":true})).await, false)?;
             app = resolve_app(
                 &apps
@@ -749,25 +990,28 @@ impl ComputerUseRuntime {
             call("list_windows", json!({"pid":pid,"app_context":true})).await,
             false,
         )?;
-        if observing {
-            if let Some(action) = state.last_action.take() {
-                let deadline = action + std::time::Duration::from_millis(400);
-                let mut quiet = 0;
-                while std::time::Instant::now() < deadline {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    let next = checked(
-                        call("list_windows", json!({"pid":pid,"app_context":true})).await,
-                        false,
-                    )?;
-                    if next.structured_content == windows.structured_content {
-                        quiet += 1;
-                    } else {
-                        quiet = 0;
-                    }
-                    windows = next;
-                    if quiet >= 2 && action.elapsed() >= std::time::Duration::from_millis(300) {
-                        break;
-                    }
+        let had_action = if observing {
+            state.last_action.take()
+        } else {
+            None
+        };
+        if let Some(action) = had_action {
+            let deadline = action + std::time::Duration::from_millis(400);
+            let mut quiet = 0;
+            while std::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                let next = checked(
+                    call("list_windows", json!({"pid":pid,"app_context":true})).await,
+                    false,
+                )?;
+                if next.structured_content == windows.structured_content {
+                    quiet += 1;
+                } else {
+                    quiet = 0;
+                }
+                windows = next;
+                if quiet >= 2 && action.elapsed() >= std::time::Duration::from_millis(200) {
+                    break;
                 }
             }
         }
@@ -791,7 +1035,7 @@ impl ComputerUseRuntime {
             .await?;
             return Ok(ToolResult::text(wait::status(&result)).with_structured(result));
         }
-        let window = state.select_window(
+        let mut window = state.select_window(
             pid,
             &windows
                 .structured_content
@@ -799,24 +1043,26 @@ impl ComputerUseRuntime {
                 .map(|value| value["windows"].clone())
                 .unwrap_or(Value::Null),
         )?;
-        let (pid, window_id) = state.window.expect("selected window");
+        let (pid, mut window_id) = state.window.expect("selected window");
         if state.shot.is_some_and(|shot| !shot.matches(&window)) {
             state.shot = None;
             state.shot_failure = Some("window_resized");
         }
         authorize_app(name, &args, Some(pid), Some(window_id))?;
         if observing {
-            let budget = args
-                .get("max_text_chars")
-                .and_then(Value::as_u64)
-                .unwrap_or(24000);
-            if !(512..=1000000).contains(&budget) {
-                return Err(error(
-                    "invalid_arguments",
-                    "max_text_chars must be between 512 and 1000000.",
-                    false,
-                ));
-            }
+            let budget = if let Some(explicit) = args.get("max_text_chars").and_then(Value::as_u64)
+            {
+                if !(512..=1000000).contains(&explicit) {
+                    return Err(error(
+                        "invalid_arguments",
+                        "max_text_chars must be between 512 and 1000000.",
+                        false,
+                    ));
+                }
+                TextBudget::Chars(explicit as usize)
+            } else {
+                TextBudget::Bytes(DEFAULT_INLINE_TEXT_BYTES)
+            };
             let screenshot_only = name == "get_screenshot";
             let mut input = json!({"pid":pid,"window_id":window_id,"app_context":true,
                 "include_screenshot":name == "get_screenshot" || name == "get_ax_state_and_screenshot",
@@ -840,7 +1086,107 @@ impl ComputerUseRuntime {
                     }
                 }
             }
-            let observed = checked(call("get_window_state", input).await, false)?;
+            let mut observed = checked(call("get_window_state", input.clone()).await, false)?;
+            let needs_action_settle = had_action.is_some()
+                && !screenshot_only
+                && name != "get_app"
+                && observed.structured_content.as_ref().is_some_and(|s| {
+                    s["observation_revision"]["mode"].as_str() == Some("no_change")
+                        || s["capture_complete"] == false
+                });
+            if needs_action_settle {
+                for delay_ms in [150_u64, 250, 350] {
+                    if cancel.as_ref().is_some_and(wait::Cancellation::is_cancelled) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    if let Ok(next_windows) = checked(
+                        call("list_windows", json!({"pid":pid,"app_context":true})).await,
+                        false,
+                    ) {
+                        if let Ok(next_window) = state.select_window(
+                            pid,
+                            &next_windows
+                                .structured_content
+                                .as_ref()
+                                .map(|value| value["windows"].clone())
+                                .unwrap_or(Value::Null),
+                        ) {
+                            let (next_pid, next_wid) = state.window.expect("selected window");
+                            if next_pid == pid && next_wid != window_id {
+                                authorize_app(name, &args, Some(pid), Some(next_wid))?;
+                                window = next_window;
+                                window_id = next_wid;
+                                input["window_id"] = json!(window_id);
+                            } else if next_wid == window_id {
+                                window = next_window;
+                            }
+                        }
+                    }
+                    if let Ok(next_obs) =
+                        checked(call("get_window_state", input.clone()).await, false)
+                    {
+                        let settled = next_obs.structured_content.as_ref().is_some_and(|s| {
+                            s["observation_revision"]["mode"].as_str() != Some("no_change")
+                                && s["capture_complete"] != false
+                        });
+                        observed = next_obs;
+                        if settled {
+                            break;
+                        }
+                    }
+                }
+            }
+            if launched
+                && !screenshot_only
+                && observed
+                    .structured_content
+                    .as_ref()
+                    .is_some_and(|s| s["capture_complete"] == false)
+            {
+                let settle_deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(2500);
+                while std::time::Instant::now() < settle_deadline
+                    && !cancel.as_ref().is_some_and(wait::Cancellation::is_cancelled)
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    if let Ok(next_windows) = checked(
+                        call("list_windows", json!({"pid":pid,"app_context":true})).await,
+                        false,
+                    ) {
+                        if let Ok(next_window) = state.select_window(
+                            pid,
+                            &next_windows
+                                .structured_content
+                                .as_ref()
+                                .map(|value| value["windows"].clone())
+                                .unwrap_or(Value::Null),
+                        ) {
+                            let (next_pid, next_wid) = state.window.expect("selected window");
+                            if next_pid == pid && next_wid != window_id {
+                                authorize_app(name, &args, Some(pid), Some(next_wid))?;
+                                window = next_window;
+                                window_id = next_wid;
+                                input["window_id"] = json!(window_id);
+                            } else if next_wid == window_id {
+                                window = next_window;
+                            }
+                        }
+                    }
+                    if let Ok(next_obs) =
+                        checked(call("get_window_state", input.clone()).await, false)
+                    {
+                        let done = next_obs
+                            .structured_content
+                            .as_ref()
+                            .is_some_and(|s| s["capture_complete"] != false);
+                        observed = next_obs;
+                        if done {
+                            break;
+                        }
+                    }
+                }
+            }
             let structured = observed
                 .structured_content
                 .as_ref()
@@ -878,12 +1224,20 @@ impl ComputerUseRuntime {
                     .map(str::to_owned);
                 if next.lineage != lineage || lineage.is_none() {
                     next.ids.clear();
+                    next.tokens.clear();
                     next.delivered_revision = None;
-                    next.shot = None;
-                    next.bound_once = false;
+                    if lineage.is_some() && next.lineage.is_some() {
+                        next.shot = None;
+                        next.bound_once = false;
+                    }
                 }
                 next.lineage = lineage;
-                next.tokens.clear();
+                // Keep previously displayed tokens alive across silent (`emit: false`) reads
+                // within the same window lineage so scripts can either click a newly read ID
+                // or continue using previously displayed IDs without cross-turn `id_missing`.
+                if deliver {
+                    next.tokens.clear();
+                }
                 for element in structured["elements"].as_array().into_iter().flatten() {
                     if let Some((native, token)) = element["element_id"]
                         .as_u64()
@@ -907,16 +1261,33 @@ impl ComputerUseRuntime {
             let mode = structured["observation_revision"]["mode"]
                 .as_str()
                 .unwrap_or("full");
-            let (mut body, text_truncated) = if screenshot_only {
-                ("Window screenshot.".to_owned(), false)
+            let (mut body, spilled_path) = if screenshot_only {
+                ("Window screenshot.".to_owned(), None)
             } else {
-                next.render(raw.unwrap_or_default(), budget as usize)
+                let (rendered, full_overflow) =
+                    next.render_with_budget(raw.unwrap_or_default(), budget);
+                if let Some(full_text) = full_overflow {
+                    let saved = self.spill_full_ax(&owner_session_id, &full_text);
+                    let footer = match &saved {
+                        Some(path) => format!(
+                            "Text truncated. Full AX snapshot saved to: {} (IDs valid only until next observation).",
+                            path.display()
+                        ),
+                        None => "Text truncated.".to_owned(),
+                    };
+                    let combined = if rendered.is_empty() {
+                        footer
+                    } else {
+                        format!("{rendered}\n{footer}")
+                    };
+                    (combined, saved)
+                } else {
+                    (rendered, None)
+                }
             };
-            // A partial delivered view cannot be a diff base. A private read,
-            // however, cannot invalidate the last complete view of this lineage.
-            if deliver && text_truncated {
-                next.delivered_revision = None;
-            }
+            // Preserve delivered_revision even when inline text is truncated:
+            // subsequent unchanged observations return `(no change)` and localized
+            // updates return compact diffs instead of looping full snapshots.
             let screenshot_error = structured["screenshot_error"]
                 .as_str()
                 .unwrap_or("The driver could not establish a current image frame.");
@@ -946,6 +1317,9 @@ impl ComputerUseRuntime {
             let title = window["title"].as_str().unwrap_or_default();
             let mut metadata =
                 json!({"app":identity(&app),"name":app["name"],"window":title,"mode":mode});
+            if let Some(path) = &spilled_path {
+                metadata["full_ax_path"] = json!(path.display().to_string());
+            }
             if requested_image {
                 metadata["screenshot_available"] = json!(captured_shot.is_some());
                 if captured_shot.is_none() {
@@ -967,6 +1341,7 @@ impl ComputerUseRuntime {
                     captured_shot.is_some() && matches!(part, Content::Image { .. })
                 }),
             );
+            compress_large_png_images(&mut result)?;
             if name == "get_app" && deliver {
                 next.bound_once = true;
             }
@@ -974,22 +1349,38 @@ impl ComputerUseRuntime {
             return Ok(result);
         }
         if let Some(element) = args.get("element") {
-            let token = element
+            let Some(token) = element
                 .as_u64()
                 .and_then(|id| state.tokens.get(&id))
-                .ok_or_else(|| {
-                    error(
-                        "element_stale",
-                        "The ID is not actionable in this window's current observation.",
-                        false,
-                    )
-                })?;
+                .cloned()
+            else {
+                state.delivered_revision = None;
+                return Err(error(
+                    "element_stale",
+                    "The ID is not actionable in this window's current observation.",
+                    false,
+                ));
+            };
             let mut input = args.clone();
             input["element_token"] = json!(token);
-            state.last_action = Some(std::time::Instant::now());
-            return self
+            let result = self
                 .act(registry, name, input, pid, window_id, cancel.as_ref())
                 .await;
+            if let Err(err) = &result {
+                if err
+                    .structured_content
+                    .as_ref()
+                    .and_then(|v| v["code"].as_str())
+                    .is_some_and(|code| {
+                        matches!(code, "element_stale" | "element_outside_target_window")
+                    })
+                {
+                    state.delivered_revision = None;
+                }
+            } else {
+                state.last_action = Some(std::time::Instant::now());
+            }
+            return result;
         }
         if name == "drag" || args.get("x").is_some() || args.get("y").is_some() {
             if state.shot.is_none() {
@@ -1031,9 +1422,13 @@ impl ComputerUseRuntime {
                 args["coordinate_frame"] = shot.native_frame();
             }
         }
-        state.last_action = Some(std::time::Instant::now());
-        self.act(registry, name, args, pid, window_id, cancel.as_ref())
-            .await
+        let result = self
+            .act(registry, name, args, pid, window_id, cancel.as_ref())
+            .await;
+        if result.is_ok() {
+            state.last_action = Some(std::time::Instant::now());
+        }
+        result
     }
 
     async fn act(
@@ -1215,38 +1610,8 @@ impl ComputerUseRuntime {
                     .await,
                 false,
             )?;
-            // Keep native pixel coordinates while fitting the Node REPL image budget.
-            for part in &mut result.content {
-                if let Content::Image {
-                    data, mime_type, ..
-                } = part
-                {
-                    if mime_type == "image/png"
-                        && data.len() >= MAX_MODEL_IMAGE_BYTES.div_ceil(3) * 4
-                    {
-                        let png = BASE64
-                            .decode(data.as_bytes())
-                            .map_err(|e| error("screenshot_unavailable", e.to_string(), false))?;
-                        if png.len() <= MAX_MODEL_IMAGE_BYTES {
-                            continue;
-                        }
-                        let jpeg = crate::image_utils::png_bytes_to_jpeg(&png, 80)
-                            .map_err(|e| error("screenshot_unavailable", e.to_string(), false))?;
-                        if jpeg.len() > MAX_MODEL_IMAGE_BYTES {
-                            return Err(error(
-                                "screenshot_unavailable",
-                                "Desktop image exceeds the model image budget.",
-                                false,
-                            ));
-                        }
-                        *data = BASE64.encode(jpeg);
-                        *mime_type = "image/jpeg".into();
-                        if let Some(metadata) = &mut result.structured_content {
-                            metadata["screenshot_mime_type"] = json!("image/jpeg");
-                        }
-                    }
-                }
-            }
+            // Keep native pixel coordinates while fitting MCP & Node REPL image budgets.
+            compress_large_png_images(&mut result)?;
             let captured = result
                 .structured_content
                 .as_ref()
@@ -1397,6 +1762,7 @@ mod tests {
         tree_text: Mutex<Option<String>>,
         wait_nodes: Mutex<Vec<Value>>,
         extra_windows: Mutex<Vec<Value>>,
+        extra_apps: Mutex<Vec<Value>>,
         incomplete_window: Mutex<Option<u64>>,
         read_states: Mutex<Vec<Value>>,
     }
@@ -1426,9 +1792,13 @@ mod tests {
                     result.content.push(Content::image_png(self.fixture.desktop_image.lock().unwrap().clone().unwrap_or_else(|| "AQ==".into()))); result
                 },
                 "get_screen_size" => ToolResult::text("geometry").with_structured(json!({"width":*self.fixture.screen_width.lock().unwrap(),"height":500,"scale_factor":2.0})),
-                "list_apps" => ToolResult::text("").with_structured(json!({"apps":[{
-                    "name":"Fixture", "bundle_id":"org.qwen.fixture", "launch_path":"/Applications/Fixture.app", "pid":42,"running":true,
-                }]})),
+                "list_apps" => {
+                    let mut apps = vec![json!({
+                        "name":"Fixture", "bundle_id":"org.qwen.fixture", "launch_path":"/Applications/Fixture.app", "pid":42,"running":true,
+                    })];
+                    apps.extend(self.fixture.extra_apps.lock().unwrap().iter().cloned());
+                    ToolResult::text("").with_structured(json!({"apps":apps}))
+                }
                 "list_windows" => {
                     let mut windows = vec![json!({
                         "pid":42,"window_id":window,"title":"Fixture window","is_app_target":true,"z_index":1,"bounds":{"width":*self.fixture.window_width.lock().unwrap(),"height":600},
@@ -1608,10 +1978,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_actual_visible_text_truncation_breaks_the_delivered_baseline() {
+    async fn visible_text_truncation_preserves_delivered_baseline_and_spills_full_snapshot() {
         let (mut registry, fixture, context) = setup();
         registry.enable_programmatic_computer_use();
-        let marker = "Text truncated. Request force_full:true with a larger max_text_chars.";
         let ax = |deliver| {
             call(
                 &registry,
@@ -1621,25 +1990,76 @@ mod tests {
                 "budget",
             )
         };
-        *fixture.tree_text.lock().unwrap() = Some(format!("[100] StaticText {marker:?}"));
-        assert!(text(&ax(true).await).contains(marker)); // literal, not truncation
-        *fixture.tree_text.lock().unwrap() =
-            Some(format!("[100] StaticText \"{}\"", "界".repeat(600)));
-        assert!(text(&ax(false).await).contains(marker)); // hidden full, truncated
-        assert!(text(&ax(true).await).contains(marker)); // visible, truncated
+        let huge = format!("[100] StaticText \"{}\"", "界".repeat(600));
+        *fixture.tree_text.lock().unwrap() = Some(huge.clone());
+        let first = ax(true).await;
+        let first_text = text(&first);
+        assert!(first_text.contains("Text truncated. Full AX snapshot saved to:"));
+        let spill_path = first
+            .structured_content
+            .as_ref()
+            .and_then(|v| v["full_ax_path"].as_str())
+            .expect("truncated AX must spill full snapshot to session file")
+            .to_owned();
+        let spilled = std::fs::read_to_string(&spill_path).expect("spilled file readable");
+        assert!(spilled.contains(&"界".repeat(600)));
+
+        // Next observation keeps delivered_revision instead of forcing a full-AX loop.
         *fixture.tree_text.lock().unwrap() = None;
-        assert!(text(&ax(true).await).contains("Save"));
-        let calls = fixture.calls.lock().unwrap();
-        let revisions: Vec<_> = calls
-            .iter()
-            .filter(|(tool, _)| tool == "get_window_state")
-            .map(|(_, args)| &args["observation_revision"])
-            .collect();
-        assert_eq!(revisions.len(), 4);
-        assert_eq!(revisions[1]["pin"], false);
-        assert_eq!(revisions[2]["base_revision_id"], "r1");
-        assert_eq!(revisions[3]["force_full"], true);
-        assert!(revisions[3].get("base_revision_id").is_none());
+        let second = ax(true).await;
+        assert!(text(&second).contains("Save"));
+        {
+            let calls = fixture.calls.lock().unwrap();
+            let revisions: Vec<_> = calls
+                .iter()
+                .filter(|(tool, _)| tool == "get_window_state")
+                .map(|(_, args)| &args["observation_revision"])
+                .collect();
+            assert_eq!(revisions.len(), 2);
+            assert_eq!(revisions[0]["force_full"], true);
+            assert_eq!(revisions[1]["force_full"], false);
+            assert_eq!(revisions[1]["base_revision_id"], "r1");
+        }
+
+        // Runtime drop cleans up the spilled snapshot directory automatically.
+        drop(registry);
+        assert!(!std::path::Path::new(&spill_path).exists());
+    }
+
+    #[tokio::test]
+    async fn quiet_read_preserves_previously_displayed_element_tokens() {
+        let (mut registry, fixture, context) = setup();
+        registry.enable_programmatic_computer_use();
+        let first = call(
+            &registry,
+            context.clone(),
+            "get_app",
+            json!({"app":"Fixture"}),
+            "quiet-merge",
+        )
+        .await;
+        assert_ne!(first.is_error, Some(true));
+        // Perform a silent read (`deliver: false`) whose elements list omits the original ID 1.
+        *fixture.tree_text.lock().unwrap() = Some(" [99] Button \"Other\"".to_owned());
+        let silent = call(
+            &registry,
+            context.clone(),
+            "get_ax_state",
+            json!({"app":"Fixture", "deliver": false}),
+            "quiet-merge",
+        )
+        .await;
+        assert_ne!(silent.is_error, Some(true));
+        // Clicking the previously displayed ID 1 still resolves cleanly instead of `element_stale`.
+        let clicked = call(
+            &registry,
+            context.clone(),
+            "click",
+            json!({"app":"Fixture", "element": 1}),
+            "quiet-merge",
+        )
+        .await;
+        assert_ne!(clicked.is_error, Some(true));
     }
 
     #[tokio::test]
@@ -2498,5 +2918,136 @@ mod tests {
             resolve_app(&apps, "c:\\EDITOR.exe").unwrap()["bundle_id"],
             "C:\\Editor.exe"
         );
+    }
+
+    #[tokio::test]
+    async fn element_stale_triggers_one_shot_full_resync_on_next_observation() {
+        let (registry, fixture, context) = setup();
+        call(
+            &registry,
+            context.clone(),
+            "get_app",
+            json!({"app":"Fixture"}),
+            "stale-resync",
+        )
+        .await;
+        // Normal follow-up uses diff (`force_full: false`).
+        call(
+            &registry,
+            context.clone(),
+            "get_ax_state",
+            json!({"app":"Fixture"}),
+            "stale-resync",
+        )
+        .await;
+        let last_obs = fixture
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "get_window_state")
+            .unwrap()
+            .1
+            .clone();
+        assert_eq!(last_obs["observation_revision"]["force_full"], false);
+
+        // Clicking an unknown/stale element ID resets `delivered_revision` so the
+        // very next `get_ax_state` delivers a fresh full tree instead of `(no change)`.
+        let stale = call(
+            &registry,
+            context.clone(),
+            "click",
+            json!({"app":"Fixture","element":999}),
+            "stale-resync",
+        )
+        .await;
+        assert_eq!(stale.structured_content.unwrap()["code"], "element_stale");
+
+        call(
+            &registry,
+            context.clone(),
+            "get_ax_state",
+            json!({"app":"Fixture"}),
+            "stale-resync",
+        )
+        .await;
+        let resync_obs = fixture
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "get_window_state")
+            .unwrap()
+            .1
+            .clone();
+        assert_eq!(resync_obs["observation_revision"]["force_full"], true);
+
+        // Subsequent observation returns to compact diffing automatically.
+        call(
+            &registry,
+            context,
+            "get_ax_state",
+            json!({"app":"Fixture"}),
+            "stale-resync",
+        )
+        .await;
+        let resumed_diff = fixture
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "get_window_state")
+            .unwrap()
+            .1
+            .clone();
+        assert_eq!(resumed_diff["observation_revision"]["force_full"], false);
+    }
+
+    #[tokio::test]
+    async fn get_state_compacts_system_daemons_and_duplicate_empty_windows() {
+        let (registry, fixture, context) = setup();
+        fixture.extra_apps.lock().unwrap().extend([
+            json!({"name":"Finder","bundle_id":"com.apple.finder","launch_path":"/System/Library/CoreServices/Finder.app","pid":101,"running":true}),
+            json!({"name":"Spotlight","bundle_id":"com.apple.Spotlight","launch_path":"/System/Library/CoreServices/Spotlight.app","pid":102,"running":true}),
+            json!({"name":"talagentd","bundle_id":"com.apple.talagent","launch_path":"/System/Library/CoreServices/talagentd","pid":103,"running":true}),
+            json!({"name":"Chess","bundle_id":"com.apple.Chess","launch_path":"/System/Applications/Chess.app","pid":0,"running":false}),
+            json!({"name":"聚水潭","bundle_id":"com.jst.app","launch_path":"/Users/pipiwu/Applications/聚水潭.app","pid":0,"running":false}),
+            json!({"name":"node","bundle_id":"","launch_path":"/opt/homebrew/bin/node","pid":104,"running":true}),
+        ]);
+        fixture.extra_windows.lock().unwrap().extend([
+            // Duplicate empty-title windows for Fixture (which already has titled "Fixture window").
+            json!({"pid":42,"window_id":10,"title":"","minimized":false,"z_index":2,"bounds":{"width":800,"height":600}}),
+            json!({"pid":42,"window_id":11,"title":"","minimized":false,"z_index":3,"bounds":{"width":800,"height":600}}),
+            // Empty-title Spotlight window should be dropped along with Spotlight daemon.
+            json!({"pid":102,"window_id":12,"title":"","minimized":false,"z_index":4,"bounds":{"width":800,"height":600}}),
+            // Titled Finder window should be kept.
+            json!({"pid":101,"window_id":13,"title":"Applications","minimized":false,"z_index":5,"bounds":{"width":800,"height":600}}),
+        ]);
+        let res = call(&registry, context, "get_state", json!({}), "compact").await;
+        assert_ne!(res.is_error, Some(true), "{}", text(&res));
+        let structured = res.structured_content.unwrap();
+        let app_names: Vec<&str> = structured["apps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a["displayName"].as_str())
+            .collect();
+        assert!(app_names.contains(&"Fixture"));
+        assert!(app_names.contains(&"Finder"));
+        assert!(app_names.contains(&"聚水潭"));
+        assert!(!app_names.contains(&"Spotlight"));
+        assert!(!app_names.contains(&"talagentd"));
+        assert!(!app_names.contains(&"Chess"));
+        assert!(!app_names.contains(&"node"));
+        let window_titles: Vec<&str> = structured["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|w| w["title"].as_str())
+            .collect();
+        assert_eq!(window_titles, vec!["Fixture window", "Applications"]);
     }
 }

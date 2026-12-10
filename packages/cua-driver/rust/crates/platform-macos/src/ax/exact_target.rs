@@ -25,7 +25,19 @@ use super::tree::AXIdentity;
 use crate::windows::{all_windows, resolve_window_owner, WindowOwner};
 
 /// Bounded `AXParent` ascent to the nearest window or sheet.
-const MAX_ANCESTRY_DEPTH: usize = 40;
+/// Deep React/Electron web trees regularly exceed 40 DOM levels.
+const MAX_ANCESTRY_DEPTH: usize = 128;
+
+unsafe fn direct_element_window_id(element: AXUIElementRef) -> Option<u32> {
+    let mut window_id = 0;
+    if _AXUIElementGetWindow(element, &mut window_id) == kAXErrorSuccess && window_id != 0 {
+        return Some(window_id);
+    }
+    let window = copy_element_attr(element, "AXWindow")?;
+    let window_id = ax_get_window_id(window);
+    CFRelease(window as CFTypeRef);
+    window_id
+}
 
 /// Resolve the CGWindowID of the top-level AX window that owns `element`.
 ///
@@ -48,6 +60,7 @@ unsafe fn element_window_id_before(
     let _ = AXUIElementSetMessagingTimeout(element, 0.5);
     let mut current: AXUIElementRef = element;
     let mut owned = false;
+    let mut ancestor_candidate: Option<u32> = None;
     for _ in 0..MAX_ANCESTRY_DEPTH {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             break;
@@ -67,11 +80,22 @@ unsafe fn element_window_id_before(
                 }
                 return resolved;
             }
+            Some("AXWebArea") => {
+                if ancestor_candidate.is_none() {
+                    ancestor_candidate = direct_element_window_id(current);
+                }
+            }
             Some("AXApplication") | None => break,
             _ => {}
         }
         let parent = copy_element_attr(current, "AXParent");
         if owned {
+            if parent.is_none()
+                && ancestor_candidate.is_none()
+                && !deadline.is_some_and(|d| Instant::now() >= d)
+            {
+                ancestor_candidate = direct_element_window_id(current);
+            }
             CFRelease(current as CFTypeRef);
             owned = false;
         }
@@ -84,19 +108,15 @@ unsafe fn element_window_id_before(
         }
     }
     if owned {
+        if ancestor_candidate.is_none() && !deadline.is_some_and(|d| Instant::now() >= d) {
+            ancestor_candidate = direct_element_window_id(current);
+        }
         CFRelease(current as CFTypeRef);
     }
     if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-        return None;
+        return ancestor_candidate;
     }
-    let mut window_id = 0;
-    if _AXUIElementGetWindow(element, &mut window_id) == kAXErrorSuccess && window_id != 0 {
-        return Some(window_id);
-    }
-    let window = copy_element_attr(element, "AXWindow")?;
-    let window_id = ax_get_window_id(window);
-    CFRelease(window as CFTypeRef);
-    window_id
+    direct_element_window_id(element).or(ancestor_candidate)
 }
 
 unsafe fn is_app_menu(
@@ -376,12 +396,25 @@ pub(crate) fn validate_keyboard_target(pid: i32, window_id: u32) -> anyhow::Resu
     }
 }
 
-/// One fresh AX window or attached sheet: its mapped ID and minimized state.
+/// One fresh AX window or attached sheet: its mapped ID, minimized state, and
+/// (when the surface is a proven attached modal `AXSheet`) its root window ID.
 /// `minimized: None` means the attribute could not be read — unknown, not
 /// "not minimized".
 struct AxWindowRecord {
     window_id: u32,
     minimized: Option<bool>,
+    attached_to_window_id: Option<u32>,
+}
+
+unsafe fn sheet_root_window_id(window: AXUIElementRef, window_id: u32) -> Option<u32> {
+    if copy_string_attr(window, "AXRole").as_deref() != Some("AXSheet") {
+        return None;
+    }
+    let parent = copy_element_attr(window, "AXParent")?;
+    let _ = AXUIElementSetMessagingTimeout(parent, 0.2);
+    let parent_id = ax_get_window_id(parent);
+    CFRelease(parent as CFTypeRef);
+    parent_id.filter(|&id| id != window_id)
 }
 
 fn attached_sheet_record(
@@ -401,6 +434,7 @@ fn attached_sheet_record(
         window_id,
         // Attached sheets minimize with their proven root window.
         minimized: root.minimized,
+        attached_to_window_id: Some(root_window_id),
     })
 }
 
@@ -435,6 +469,7 @@ unsafe fn ax_window_records(
             ax_get_window_id(window).map(|window_id| AxWindowRecord {
                 window_id,
                 minimized: window_minimized_state(window, window_id),
+                attached_to_window_id: sheet_root_window_id(window, window_id),
             })
         })
         .collect();
@@ -450,6 +485,7 @@ unsafe fn ax_window_records(
                     records.push(AxWindowRecord {
                         window_id: target_window_id,
                         minimized: window_minimized_state(window, target_window_id),
+                        attached_to_window_id: sheet_root_window_id(window, target_window_id),
                     });
                     CFRelease(window as CFTypeRef);
                     break;
@@ -458,11 +494,14 @@ unsafe fn ax_window_records(
             }
         }
     }
-    if windows_read.complete
-        && !records
+    let target_missing = !records
+        .iter()
+        .any(|record| record.window_id == target_window_id);
+    let target_needs_sheet_link = records.len() > 1
+        && records
             .iter()
-            .any(|record| record.window_id == target_window_id)
-    {
+            .any(|record| record.window_id == target_window_id && record.attached_to_window_id.is_none());
+    if windows_read.complete && (target_missing || target_needs_sheet_link) {
         let (sheets, complete) = super::sheets::copy_attached_sheets(&windows);
         if complete {
             let all_sheets_mapped = sheets.iter().all(|sheet| {
@@ -472,6 +511,17 @@ unsafe fn ax_window_records(
                     })
             });
             for sheet in sheets {
+                if let (Some(sheet_wid), Some(root_wid)) = (sheet.window_id, sheet.root_window_id) {
+                    if let Some(existing) = records
+                        .iter_mut()
+                        .find(|record| record.window_id == sheet_wid)
+                    {
+                        if existing.attached_to_window_id.is_none() && root_wid != sheet_wid {
+                            existing.attached_to_window_id = Some(root_wid);
+                        }
+                        continue;
+                    }
+                }
                 if let Some(record) =
                     attached_sheet_record(sheet.window_id, sheet.root_window_id, &records)
                 {
@@ -489,6 +539,7 @@ unsafe fn ax_window_records(
                     records.push(AxWindowRecord {
                         window_id: target_window_id,
                         minimized: window_minimized_state(window, target_window_id),
+                        attached_to_window_id: sheet_root_window_id(window, target_window_id),
                     });
                     CFRelease(window as CFTypeRef);
                 }
@@ -514,11 +565,19 @@ fn count_competing_keyboard_destinations(
     window_server_rows: impl IntoIterator<Item = (i32, u32)>,
     ax_records: &[AxWindowRecord],
 ) -> usize {
+    // When target_window_id is a proven modal AXSheet attached to root_id,
+    // AppKit modally blocks keyboard input to root_id while the sheet is open.
+    // Exclude only that blocked parent; unrelated sibling windows still compete.
+    let blocked_sheet_parent = ax_records
+        .iter()
+        .find(|record| record.window_id == target_window_id)
+        .and_then(|record| record.attached_to_window_id);
     window_server_rows
         .into_iter()
         .filter(|(owner_pid, window_id)| {
             *owner_pid == pid
                 && *window_id != target_window_id
+                && blocked_sheet_parent != Some(*window_id)
                 && ax_records
                     .iter()
                     .any(|record| record.window_id == *window_id && record.minimized != Some(true))
@@ -614,7 +673,52 @@ mod tests {
         AxWindowRecord {
             window_id,
             minimized,
+            attached_to_window_id: None,
         }
+    }
+
+    #[test]
+    fn attached_modal_sheet_excludes_only_its_blocked_parent_from_keyboard_competition() {
+        let sheet = AxWindowRecord {
+            window_id: 11,
+            minimized: Some(false),
+            attached_to_window_id: Some(10),
+        };
+        let parent = ax_window(10, Some(false));
+        let unrelated = ax_window(12, Some(false));
+
+        // Targeting the attached sheet with only its parent open: 0 competing destinations.
+        assert_eq!(
+            count_competing_keyboard_destinations(42, 11, [(42, 10), (42, 11)], &[parent, sheet]),
+            0
+        );
+        // Targeting the parent while its sheet is open: sheet still competes (fail-closed).
+        let parent2 = ax_window(10, Some(false));
+        let sheet2 = AxWindowRecord {
+            window_id: 11,
+            minimized: Some(false),
+            attached_to_window_id: Some(10),
+        };
+        assert_eq!(
+            count_competing_keyboard_destinations(42, 10, [(42, 10), (42, 11)], &[parent2, sheet2]),
+            1
+        );
+        // Targeting the attached sheet when an unrelated 3rd window exists: still competes.
+        let parent3 = ax_window(10, Some(false));
+        let sheet3 = AxWindowRecord {
+            window_id: 11,
+            minimized: Some(false),
+            attached_to_window_id: Some(10),
+        };
+        assert_eq!(
+            count_competing_keyboard_destinations(
+                42,
+                11,
+                [(42, 10), (42, 11), (42, 12)],
+                &[parent3, sheet3, unrelated]
+            ),
+            1
+        );
     }
 
     #[test]

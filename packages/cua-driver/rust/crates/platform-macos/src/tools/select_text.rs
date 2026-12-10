@@ -80,7 +80,10 @@ impl Tool for SelectTextTool {
                 )
             }
         };
-        let Some(element) = element_cache.get_element_retained(pid, window_id, index) else {
+        let Some(element) = element_cache
+            .get_element_retained_or_refetch(pid, window_id, index)
+            .await
+        else {
             return refusal(
                 "stale_element",
                 "The text element is stale. Observe the app again.",

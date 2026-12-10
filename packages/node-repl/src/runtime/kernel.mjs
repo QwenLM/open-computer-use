@@ -262,6 +262,14 @@ function emitText(kind, level, text, meta) {
     return;
   }
   const original = String(text);
+  if (
+    !tag &&
+    !advisory &&
+    (kind === 'write' || kind === 'console') &&
+    activeExec.emittedCuaTexts.has(original)
+  ) {
+    return;
+  }
   let kept = capText(original);
   if (original.length > MAX_TEXT_EVENT_CHARS) {
     activeExec.rawTextTruncated = true;
@@ -280,6 +288,9 @@ function emitText(kind, level, text, meta) {
     );
     activeExec.rawTextTruncated = true;
     recordDroppedTag(tag);
+  }
+  if (tag?.source === 'cua.state' && kept === original && original.length > 0) {
+    activeExec.emittedCuaTexts.add(original);
   }
   activeExec.textEventCount += 1;
   activeExec.rawTextBytes += Buffer.byteLength(kept, 'utf8');
@@ -1069,6 +1080,7 @@ async function handleExec(message) {
     imageChars: 0,
     imagesDropped: 0,
     droppedTags: new Map(),
+    emittedCuaTexts: new Set(),
     previousDroppedTags: message.droppedTags ?? [],
   };
   Object.defineProperty(exec.abortController.signal, 'waitUntil', {
