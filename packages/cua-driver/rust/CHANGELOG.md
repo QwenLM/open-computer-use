@@ -1,3 +1,13 @@
+# 0.29.0 (unreleased)
+
+- Filter boilerplate Web actions (`AXShowMenu`, `AXScrollToVisible`) and per-line `in_web_content=true` text from rendered AX snapshots while preserving `AXNode.in_web_content`; collapse empty unlabeled Web layout containers and stop probing `AXFocused` settability on unfocused empty layout wrappers.
+- Raise default `max_text_chars` from `12000` to `24000`, preserve `delivered_revision` across `deliver: false` reads, forward AX options on `getApp`, and compact `get_state` output by filtering anonymous empty-title windows.
+- Improve macOS AX target readiness and modal handling: increase background AX probe timeout (`0.1s` -> `1.0s`, ancestry `0.5s`), check `AXFocusedWindow`/`AXMainWindow` when `AXWindows` omits the target, treat on-screen modal dialogs/sheets whose `AXMinimized` attribute is unsupported as non-minimized, retry transient `AXCopyActionNames` reads, and return structured `element_stale` immediately when an element becomes invalid (`kAXErrorInvalidUIElement`).
+- Fix Chromium/Web form input reliability on macOS: prefer `CFString` over `CFNumber` on editable text controls and editable `<input type="number">` (`AXIncrementor` exposing `AXSelectedTextRange`), route `type_app_text` inside `AXWebArea` directly to `CGEvent` Unicode keystrokes, and poll briefly (`5 × 40ms`) before reporting `write_not_applied`.
+- Improve Node REPL ergonomics and output integrity: allow cross-cell top-level `const`/`let`/`function`/`class` redeclaration with error rollback and preserved `var` closure semantics, insert newline boundaries when coalescing adjacent structured text blocks, deduplicate redundant untagged `nodeRepl.write(...)` echoes so `cua.state` revision tags survive budget truncation, and clarify `cua` runtime guidance (including single-binding and avoiding undefined `image()`/`text()` helpers).
+
+See [design notes](../../../docs/design/ax-feedback-optimization.md) and [validation history](../../../docs/histories/2026-12-05-ax-feedback-optimization.md).
+
 # 0.28.0 (unreleased)
 
 - Keep the delivered AX baseline pinned across hidden reads, action readback and waits; repeated app selection returns diffs.
