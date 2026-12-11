@@ -67,11 +67,11 @@ Call `cua.rewriteDocumentation()` after context compaction. `cua.desktop` provid
 
 Install Node.js **22 or later**, including npm, and the MCP client you want to
 use. Run the server on the computer whose desktop you want to control.
-The commands below target **0.30.0** and require that version's npm packages
-and native GitHub Release (`cua-driver-rs-v0.30.0`) to be published.
+The commands below target **0.31.0** and require that version's npm packages
+and native GitHub Release (`cua-driver-rs-v0.31.0`) to be published.
 
 `npx` downloads the server on first launch. It automatically installs
-`@qwen-code/cua-sdk@0.30.0` and `@qwen-code/browser-use@0.30.0`; the SDK's
+`@qwen-code/cua-sdk@0.31.0` and `@qwen-code/browser-use@0.31.0`; the SDK's
 installation downloads the matching native payload and verifies its SHA-256
 checksum. Allow npm installation scripts and network access to npm and GitHub
 Releases. No separate SDK install, manual SDK import, skill installation,
@@ -87,7 +87,7 @@ the same version. For direct native MCP tools instead of JavaScript, see the
 On macOS/Linux:
 
 ```bash
-qwen mcp add --scope user node-repl npx -y @qwen-code/node-repl-mcp@0.30.0
+qwen mcp add --scope user node-repl npx -y @qwen-code/node-repl-mcp@0.31.0
 ```
 
 This writes the server entry to `~/.qwen/settings.json`. Use `--scope project`
@@ -99,7 +99,7 @@ settings entry is:
   "mcpServers": {
     "node-repl": {
       "command": "npx",
-      "args": ["-y", "@qwen-code/node-repl-mcp@0.30.0"],
+      "args": ["-y", "@qwen-code/node-repl-mcp@0.31.0"],
     },
   },
 }
@@ -110,7 +110,7 @@ settings entry is:
 On macOS/Linux:
 
 ```bash
-claude mcp add --scope user --transport stdio node-repl -- npx -y @qwen-code/node-repl-mcp@0.30.0
+claude mcp add --scope user --transport stdio node-repl -- npx -y @qwen-code/node-repl-mcp@0.31.0
 ```
 
 User scope is stored in `~/.claude.json`. Use `--scope project` to write the
@@ -123,7 +123,7 @@ JSON shape as above. See the
 On macOS/Linux:
 
 ```bash
-codex mcp add node-repl -- npx -y @qwen-code/node-repl-mcp@0.30.0
+codex mcp add node-repl -- npx -y @qwen-code/node-repl-mcp@0.31.0
 ```
 
 Alternatively, add the following to `~/.codex/config.toml`. The longer startup
@@ -133,7 +133,7 @@ existing table if you registered the server with the CLI.
 ```toml
 [mcp_servers.node-repl]
 command = "npx"
-args = ["-y", "@qwen-code/node-repl-mcp@0.30.0"]
+args = ["-y", "@qwen-code/node-repl-mcp@0.31.0"]
 startup_timeout_sec = 120
 ```
 
@@ -148,17 +148,17 @@ your chosen client:
 
 ```powershell
 # Qwen Code
-qwen mcp add --scope user node-repl cmd.exe /d /c npx -y @qwen-code/node-repl-mcp@0.30.0
+qwen mcp add --scope user node-repl cmd.exe /d /c npx -y @qwen-code/node-repl-mcp@0.31.0
 
 # Claude Code
-claude mcp add --scope user --transport stdio node-repl -- cmd.exe /d /c npx -y @qwen-code/node-repl-mcp@0.30.0
+claude mcp add --scope user --transport stdio node-repl -- cmd.exe /d /c npx -y @qwen-code/node-repl-mcp@0.31.0
 
 # Codex
-codex mcp add node-repl -- cmd.exe /d /c npx -y @qwen-code/node-repl-mcp@0.30.0
+codex mcp add node-repl -- cmd.exe /d /c npx -y @qwen-code/node-repl-mcp@0.31.0
 ```
 
 For manual JSON/TOML configuration on Windows, set `command` to `"cmd.exe"`
-and `args` to `["/d", "/c", "npx", "-y", "@qwen-code/node-repl-mcp@0.30.0"]`.
+and `args` to `["/d", "/c", "npx", "-y", "@qwen-code/node-repl-mcp@0.31.0"]`.
 
 ### Permissions and connection check
 
@@ -231,7 +231,7 @@ add the following allowlist to the existing server entry in `config.toml`:
 ```toml
 [mcp_servers.node-repl]
 command = "npx"
-args = ["-y", "@qwen-code/node-repl-mcp@0.30.0"]
+args = ["-y", "@qwen-code/node-repl-mcp@0.31.0"]
 startup_timeout_sec = 120
 env_vars = ["DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS", "XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "GTK_MODULES", "QT_ACCESSIBILITY", "QT_LINUX_ACCESSIBILITY_ALWAYS_ON"]
 ```
@@ -256,7 +256,7 @@ somewhere else, typically a headless dev box, so the Computer Use runtime can
 drive the desktop you are sitting at. On macOS:
 
 ```bash
-npx -y @qwen-code/node-repl-mcp@0.30.0 desktop-relay install
+npx -y @qwen-code/node-repl-mcp@0.31.0 desktop-relay install
 ```
 
 This installs the server and `@qwen-code/cua-sdk` under `~/.qwen/desktop-relay`

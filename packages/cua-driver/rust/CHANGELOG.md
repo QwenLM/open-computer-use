@@ -1,3 +1,13 @@
+# 0.31.0 (unreleased)
+
+- Overhaul Windows UIA observation and projection (`platform-windows`): adopt `CUIAutomation8` / `IUIAutomation2` with bounded provider timeouts, a 5-second cooperative `ObservationWalkBudget`, cached tree traversal (`GetFirstChildElementBuildCache` / `GetNextSiblingElementBuildCache`), local `RuntimeId` reconciliation, `uia/projection.rs` wrapper collapsing and contiguous node indexing, `ElementRefetchSignature` stale-element recovery, and `UIA_E_ELEMENTNOTAVAILABLE` -> `element_stale` mapping.
+- Fix Windows COM double-Release (`STATUS_HEAP_CORRUPTION`) defects by wrapping borrowed `IUIAutomationElement::from_raw` handles in `std::mem::ManuallyDrop` across `uia/scroll.rs` and `tools/impl_.rs`.
+- Resolve Windows multi-PID application ambiguity and inventory clutter: fold same-executable running PIDs onto the primary foreground/visible window PID in `ListAppsTool`; filter Windows background system daemons, sort running apps first, and cap non-running entries in `get_state`; and update `resolve_app` to fold same-identity multi-PID running entries while keeping distinct applications ambiguous.
+- Improve Windows input delivery and capture reliability: fix `FOREGROUND_TRANSACTION` self-deadlock, add soft `AttachThreadInput` fallback, batch UTF-16 surrogate pairs atomically, skip `0xE8` drain on desktop/window-switching hotkeys, implement native Windows `PasteTool` (`CF_UNICODETEXT` save/set/`Ctrl+V`/restore), attach `desktop_hid_action_record()` and align `WindowsTargetedInjection` delivery receipts, auto-escalate `background_occluded` (`sent: false`) actions to foreground, add `SetValueTool` readback polling / `SelectionItemPattern` / keyboard fallback, add `ScrollTool` UIA `ScrollPattern` and bounded directional wheel reveal, enable `PER_MONITOR_AWARE_V2` DPI awareness, filter `DWMWA_CLOAKED` windows, cache a singleton D3D11 device in `wgc.rs`, and unify `DWMWA_EXTENDED_FRAME_BOUNDS` cropping.
+- Improve `@qwen-code/cua-sdk` and `@qwen-code/node-repl-mcp` Windows compatibility: add positional `(x, y, options?)` pointer overloads in `runtime.js` / `runtime.d.ts`, make `documentation.js` platform-aware (`win32` / `linux` / `darwin`), and use case-insensitive `realpathSync.native` entry-point checks on `win32`.
+
+See [design notes](../../../docs/design/windows-uia-observation-and-delivery.md) and [release preparation history](../../../docs/histories/2026-12-11-release-0.31.0-preparation.md).
+
 # 0.30.0 (unreleased)
 
 - Batch macOS AX tree-walk attribute reads via `AXUIElementCopyMultipleAttributeValues` (16 scalar/geometry attributes per Mach IPC round-trip with per-attribute fallback), skip unnecessary `AXTitleUIElement` lookups, extract `WebArea` URLs, and raise `ObservationWalkBudget` from `1s` to `5s`.
