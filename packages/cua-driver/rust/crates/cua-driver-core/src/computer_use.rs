@@ -573,11 +573,51 @@ fn resolve_app(apps: &Value, selector: &str) -> Result<Value, ToolResult> {
             false,
         )),
         [app] => Ok((*app).clone()),
-        _ => Err(error(
-            "app_ambiguous",
-            "Use a unique application identifier or absolute path.",
-            false,
-        )),
+        many => {
+            // On Windows, an app frequently appears both as a running process and as
+            // a non-running Start-Menu shortcut with the same display name, or across
+            // multiple PIDs sharing the exact same executable identity. Prefer a
+            // unique running instance; if all running (or all matched) entries share
+            // the exact same identity, no selector could ever disambiguate them, so
+            // pick the active instance or first match rather than dead-ending.
+            let running: Vec<&&Value> = many.iter().filter(|a| a["running"] == true).collect();
+            if running.len() == 1 {
+                Ok((*running[0]).clone())
+            } else if running.len() > 1 {
+                let first_id = identity(running[0]);
+                let same_identity = running
+                    .iter()
+                    .all(|a| identity(a).eq_ignore_ascii_case(&first_id));
+                if same_identity {
+                    let chosen = running
+                        .iter()
+                        .find(|a| a["active"] == true)
+                        .copied()
+                        .unwrap_or(running[0]);
+                    Ok((*chosen).clone())
+                } else {
+                    Err(error(
+                        "app_ambiguous",
+                        "Use a unique application identifier or absolute path.",
+                        false,
+                    ))
+                }
+            } else {
+                let first_id = identity(many[0]);
+                let same_identity = many
+                    .iter()
+                    .all(|a| identity(a).eq_ignore_ascii_case(&first_id));
+                if same_identity {
+                    Ok((*many[0]).clone())
+                } else {
+                    Err(error(
+                        "app_ambiguous",
+                        "Use a unique application identifier or absolute path.",
+                        false,
+                    ))
+                }
+            }
+        }
     }
 }
 
@@ -841,7 +881,7 @@ impl ComputerUseRuntime {
                 .filter_map(|(app, _, _)| app.clone())
                 .collect();
             let mut kept_app_ids = HashSet::new();
-            let apps = raw_apps
+            let mut apps = raw_apps
                 .into_iter()
                 .filter(|app| {
                     let id = identity(app);
@@ -873,7 +913,42 @@ impl ComputerUseRuntime {
                             || id.starts_with("/opt/")
                             || id.starts_with("/bin/")
                             || id.starts_with("/sbin/");
+                        let win_daemon = {
+                            let lower_name = app["name"].as_str().unwrap_or("").to_ascii_lowercase();
+                            let lower_launch = launch.to_ascii_lowercase();
+                            matches!(
+                                lower_name.as_str(),
+                                "textinputhost"
+                                    | "textinputhost.exe"
+                                    | "shellexperiencehost"
+                                    | "shellexperiencehost.exe"
+                                    | "startmenuexperiencehost"
+                                    | "startmenuexperiencehost.exe"
+                                    | "searchhost"
+                                    | "searchhost.exe"
+                                    | "searchapp"
+                                    | "searchapp.exe"
+                                    | "lockapp"
+                                    | "lockapp.exe"
+                                    | "applicationframehost"
+                                    | "applicationframehost.exe"
+                                    | "systemsettingsbroker"
+                                    | "runtimebroker"
+                                    | "dllhost"
+                                    | "conhost"
+                                    | "ctfmon"
+                                    | "sihost"
+                                    | "dwm"
+                                    | "widgets"
+                                    | "widgetboard"
+                                    | "qwen-cua-driver"
+                                    | "qwen-cua-driver.exe"
+                                    | "node.exe"
+                            ) || lower_launch.contains("\\windows\\systemapps\\")
+                                || lower_launch.contains("\\windows\\immersivecontrolpanel\\")
+                        };
                         if is_cli
+                            || win_daemon
                             || app["name"].as_str().is_some_and(|n| {
                                 matches!(n, "Cua Driver" | "node" | "WPS Office Service")
                             })
@@ -893,6 +968,21 @@ impl ComputerUseRuntime {
                     })
                 })
                 .collect::<Vec<_>>();
+            // Put running apps first so large Start-Menu / installed-app lists never
+            // push live running apps past inline output truncation limits.
+            apps.sort_by_key(|app| if app["isRunning"] == true { 0u8 } else { 1u8 });
+            let mut non_running_kept = 0usize;
+            apps.retain(|app| {
+                if app["isRunning"] == true {
+                    return true;
+                }
+                if non_running_kept < 60 {
+                    non_running_kept += 1;
+                    true
+                } else {
+                    false
+                }
+            });
             let mut seen_empty_window_app = HashSet::new();
             let windows = raw_windows
                 .into_iter()
@@ -911,7 +1001,7 @@ impl ComputerUseRuntime {
                     json!({"app": app, "title": title, "minimized": minimized})
                 })
                 .collect::<Vec<_>>();
-            let inventory = json!({"apps":apps,"windows":windows});
+            let inventory = json!({"windows":windows,"apps":apps});
             return Ok(
                 ToolResult::text(serde_json::to_string(&inventory).unwrap())
                     .with_structured(inventory),
@@ -921,7 +1011,63 @@ impl ComputerUseRuntime {
             .get("app")
             .and_then(Value::as_str)
             .ok_or_else(|| error("app_not_found", "Provide an application selector.", false))?;
-        let mut app = resolve_app(apps, selector)?;
+        let mut app = match resolve_app(apps, selector) {
+            Ok(found) => found,
+            Err(err)
+                if matches!(
+                    err.structured_content
+                        .as_ref()
+                        .and_then(|v| v.get("code"))
+                        .and_then(Value::as_str),
+                    Some("app_not_found" | "app_ambiguous")
+                ) =>
+            {
+                // Fallback: if selector uniquely matches a running window title
+                // (e.g. "AppName · Workspace"), resolve to that window's owning app.
+                let needle = selector.trim().to_lowercase();
+                let resolved_by_title = if !needle.is_empty() {
+                    if let Ok(inv) = checked(call("list_windows", json!({})).await, false) {
+                        let matched_pids: HashSet<u64> = inv
+                            .structured_content
+                            .as_ref()
+                            .and_then(|v| v["windows"].as_array())
+                            .into_iter()
+                            .flatten()
+                            .filter(|w| {
+                                w["title"]
+                                    .as_str()
+                                    .is_some_and(|t| t.trim().to_lowercase() == needle)
+                            })
+                            .filter_map(|w| w["pid"].as_u64())
+                            .collect();
+                        let matched_apps: Vec<&Value> = apps
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|a| {
+                                a["pid"]
+                                    .as_u64()
+                                    .is_some_and(|p| matched_pids.contains(&p))
+                            })
+                            .collect();
+                        if matched_apps.len() == 1 {
+                            Some(matched_apps[0].clone())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                match resolved_by_title {
+                    Some(found) => found,
+                    None => return Err(err),
+                }
+            }
+            Err(err) => return Err(err),
+        };
         let owner = crate::tool::current_dispatch_session_identity().ok_or_else(|| {
             error(
                 "session_unavailable",
@@ -1498,7 +1644,10 @@ impl ComputerUseRuntime {
         if cfg!(any(target_os = "windows", target_os = "linux"))
             && result.is_error == Some(true)
             && refusal.is_some_and(|value| {
-                value["code"] == "background_unavailable" && value["sent"] == false
+                matches!(
+                    value["code"].as_str(),
+                    Some("background_unavailable" | "background_occluded")
+                ) && value["sent"] == false
             })
         {
             input["delivery_mode"] = json!("foreground");
@@ -3049,5 +3198,59 @@ mod tests {
             .filter_map(|w| w["title"].as_str())
             .collect();
         assert_eq!(window_titles, vec!["Fixture window", "Applications"]);
+    }
+
+    #[test]
+    fn resolve_app_folds_same_identity_multi_pid_but_keeps_distinct_apps_ambiguous() {
+        let same_exe_apps = json!([
+            {
+                "name": "ChatApp",
+                "bundle_id": "C:\\Program Files\\ChatApp\\chat.exe",
+                "launch_path": "C:\\Program Files\\ChatApp\\chat.exe",
+                "pid": 1001,
+                "running": true,
+                "active": false
+            },
+            {
+                "name": "ChatApp",
+                "bundle_id": "C:\\Program Files\\ChatApp\\chat.exe",
+                "launch_path": "C:\\Program Files\\ChatApp\\chat.exe",
+                "pid": 1002,
+                "running": true,
+                "active": true
+            }
+        ]);
+        let resolved_by_name = resolve_app(&same_exe_apps, "ChatApp").expect("should pick active PID");
+        assert_eq!(resolved_by_name["pid"], 1002);
+        let resolved_by_path = resolve_app(&same_exe_apps, "C:\\Program Files\\ChatApp\\chat.exe")
+            .expect("should pick active PID by path");
+        assert_eq!(resolved_by_path["pid"], 1002);
+
+        let distinct_apps = json!([
+            {
+                "name": "Editor",
+                "bundle_id": "C:\\Apps\\EditorA\\editor.exe",
+                "launch_path": "C:\\Apps\\EditorA\\editor.exe",
+                "pid": 2001,
+                "running": true,
+                "active": false
+            },
+            {
+                "name": "Editor",
+                "bundle_id": "C:\\Apps\\EditorB\\editor.exe",
+                "launch_path": "C:\\Apps\\EditorB\\editor.exe",
+                "pid": 2002,
+                "running": true,
+                "active": true
+            }
+        ]);
+        let err = resolve_app(&distinct_apps, "Editor").expect_err("distinct apps must stay ambiguous");
+        assert_eq!(
+            err.structured_content
+                .as_ref()
+                .and_then(|v| v.get("code"))
+                .and_then(Value::as_str),
+            Some("app_ambiguous")
+        );
     }
 }

@@ -213,6 +213,7 @@ contract_stub_tool!(
     "set_agent_cursor_theme"
 );
 contract_stub_tool!(invoke_menu_m, InvokeMenuTool, "invoke_menu");
+contract_stub_tool!(paste_m, PasteTool, "paste");
 
 stub_tool!(
     check_perms_m,
@@ -317,6 +318,7 @@ pub fn build_registry() -> cua_driver_core::tool::ToolRegistry {
     r.register(Box::new(PressKeyTool));
     r.register(Box::new(HotkeyTool));
     r.register(Box::new(SetValueTool));
+    r.register(Box::new(PasteTool));
     r.register(Box::new(InvokeMenuTool));
     r.register(Box::new(ScrollTool));
     r.register(Box::new(ScreenshotTool));

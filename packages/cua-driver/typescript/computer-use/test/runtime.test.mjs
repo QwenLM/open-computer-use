@@ -263,6 +263,12 @@ test('ergonomic aliases: disableDiffing/full, tuple points, variadic hotkey, pos
   assert.deepEqual(f.calls.at(-1), ['get_ax_state_and_screenshot', { app: 'org.fixture', force_full: true, deliver: true }]);
   await app.click([120, 240]);
   assert.deepEqual(f.calls.at(-1), ['click', { app: 'org.fixture', x: 120, y: 240 }]);
+  await app.click(120, 240);
+  assert.deepEqual(f.calls.at(-1), ['click', { app: 'org.fixture', x: 120, y: 240 }]);
+  await app.doubleClick(12, 34);
+  assert.deepEqual(f.calls.at(-1), ['double_click', { app: 'org.fixture', x: 12, y: 34 }]);
+  await app.rightClick(56, 78);
+  assert.deepEqual(f.calls.at(-1), ['right_click', { app: 'org.fixture', x: 56, y: 78 }]);
   await app.scroll([10, 20], 'd', 5);
   assert.deepEqual(f.calls.at(-1), ['scroll', { app: 'org.fixture', direction: 'down', amount: 5, x: 10, y: 20 }]);
   await app.hotkey('CMD', 'A');
@@ -271,6 +277,12 @@ test('ergonomic aliases: disableDiffing/full, tuple points, variadic hotkey, pos
   assert.deepEqual(f.calls.at(-1), ['hotkey', { app: 'org.fixture', keys: ['CMD', 'S'] }]);
   await f.cua.desktop.click([30, 40]);
   assert.deepEqual(f.calls.at(-1), ['click', { x: 30, y: 40, scope: 'desktop' }]);
+  await f.cua.desktop.click(30, 40);
+  assert.deepEqual(f.calls.at(-1), ['click', { x: 30, y: 40, scope: 'desktop' }]);
+  await f.cua.desktop.doubleClick(31, 41);
+  assert.deepEqual(f.calls.at(-1), ['double_click', { x: 31, y: 41, scope: 'desktop' }]);
+  await f.cua.desktop.rightClick(32, 42);
+  assert.deepEqual(f.calls.at(-1), ['right_click', { x: 32, y: 42, scope: 'desktop' }]);
   await f.cua.desktop.hotkey('CMD', 'SHIFT', 'G');
   assert.deepEqual(f.calls.at(-1), ['hotkey', { keys: ['CMD', 'SHIFT', 'G'], scope: 'desktop' }]);
   const doc = documentation('darwin');
@@ -278,4 +290,9 @@ test('ergonomic aliases: disableDiffing/full, tuple points, variadic hotkey, pos
   assert.match(doc, /forceFull/);
   assert.doesNotMatch(doc, /maxElements/);
   assert.doesNotMatch(doc, /maxDepth/);
+  const winDoc = documentation('win32');
+  assert.match(winDoc, /\["CTRL", "S"\]/);
+  assert.match(winDoc, /\["ALT","TAB"\]/);
+  assert.match(winDoc, /Notepad/);
+  assert.match(winDoc, /String\.raw/);
 });

@@ -160,6 +160,16 @@ export function createCua(runtime, { computer, browserModule } = {}) {
     }
     return value;
   };
+  const pointCall = (target, second, third) => (
+    typeof target === 'number' && typeof second === 'number'
+      ? [{ x: target, y: second }, third]
+      : [point(target), second]
+  );
+  const desktopPointCall = (target, second, third) => (
+    typeof target === 'number' && typeof second === 'number'
+      ? [{ x: target, y: second }, third]
+      : [desktopPoint(target), second]
+  );
   const desktopPoint = (value) => (
     Array.isArray(value) && value.length === 2 && typeof value[0] === 'number' && typeof value[1] === 'number'
       ? { x: value[0], y: value[1] }
@@ -239,9 +249,18 @@ export function createCua(runtime, { computer, browserModule } = {}) {
         const result = await app.call('wait_for', { condition, ...parameters(normalized) }, { ...options(normalized), readOnly: true });
         return { met: result.structured.met, elapsedMs: result.structured.elapsed_ms };
       }),
-      click: (target, input) => act('click', point(target), input),
-      doubleClick: (target, input) => act('double_click', point(target), input),
-      rightClick: (target, input) => act('right_click', point(target), input),
+      click: (target, second, third) => {
+        const [pt, input] = pointCall(target, second, third);
+        return act('click', pt, input);
+      },
+      doubleClick: (target, second, third) => {
+        const [pt, input] = pointCall(target, second, third);
+        return act('double_click', pt, input);
+      },
+      rightClick: (target, second, third) => {
+        const [pt, input] = pointCall(target, second, third);
+        return act('right_click', pt, input);
+      },
       scroll: (target, dirOrInput, amount, extra) => act('scroll', point(target), normalizeScrollInput(dirOrInput, amount, extra)),
       drag: (input) => act('drag', {}, input),
       performSecondaryAction: (element, action, input) => act('perform_secondary_action', { element, action }, input),
@@ -277,9 +296,18 @@ export function createCua(runtime, { computer, browserModule } = {}) {
   }
   const desktop = Object.freeze({
     getScreenshot: (input) => desktopCall('get_screenshot', {}, input),
-    click: (target, input) => desktopCall('click', desktopPoint(target), input),
-    doubleClick: (target, input) => desktopCall('double_click', desktopPoint(target), input),
-    rightClick: (target, input) => desktopCall('right_click', desktopPoint(target), input),
+    click: (target, second, third) => {
+      const [pt, input] = desktopPointCall(target, second, third);
+      return desktopCall('click', pt, input);
+    },
+    doubleClick: (target, second, third) => {
+      const [pt, input] = desktopPointCall(target, second, third);
+      return desktopCall('double_click', pt, input);
+    },
+    rightClick: (target, second, third) => {
+      const [pt, input] = desktopPointCall(target, second, third);
+      return desktopCall('right_click', pt, input);
+    },
     scroll: (target, dirOrInput, amount, extra) => desktopCall('scroll', desktopPoint(target), normalizeScrollInput(dirOrInput, amount, extra)),
     drag: (input) => desktopCall('drag', {}, input),
     typeText: (text, input) => desktopCall('type_text', { text }, input),

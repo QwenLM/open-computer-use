@@ -28,8 +28,11 @@ export interface RuntimeApp {
   getAXStateAndScreenshot(options?: ObservationOptions): Promise<CombinedObservation>;
   waitFor(condition: WaitCondition, options?: CallOptions & { timeoutMs?: number }): Promise<WaitResult>;
   click(point: AppPoint, options?: ActionOptions & { key?: string | string[]; button?: 'left' | 'right' | 'middle'; count?: number }): Promise<void>;
+  click(x: number, y: number, options?: ActionOptions & { key?: string | string[]; button?: 'left' | 'right' | 'middle'; count?: number }): Promise<void>;
   doubleClick(point: AppPoint, options?: ActionOptions): Promise<void>;
+  doubleClick(x: number, y: number, options?: ActionOptions): Promise<void>;
   rightClick(point: AppPoint, options?: ActionOptions): Promise<void>;
+  rightClick(x: number, y: number, options?: ActionOptions): Promise<void>;
   scroll(point: AppPoint, options: ActionOptions & { direction: ScrollDirection; amount?: number }): Promise<void>;
   scroll(point: AppPoint, direction: ScrollDirection, amount?: number, options?: ActionOptions): Promise<void>;
   drag(options: ActionOptions & { fromX: number; fromY: number; toX: number; toY: number }): Promise<void>;
@@ -45,8 +48,11 @@ export interface RuntimeApp {
 export interface RuntimeDesktop {
   getScreenshot(options?: CallOptions & { emit?: boolean }): Promise<Uint8Array>;
   click(point: CoordPoint, options?: CallOptions & { key?: string | string[]; button?: 'left' | 'right' | 'middle'; count?: number }): Promise<void>;
+  click(x: number, y: number, options?: CallOptions & { key?: string | string[]; button?: 'left' | 'right' | 'middle'; count?: number }): Promise<void>;
   doubleClick(point: CoordPoint, options?: CallOptions): Promise<void>;
+  doubleClick(x: number, y: number, options?: CallOptions): Promise<void>;
   rightClick(point: CoordPoint, options?: CallOptions): Promise<void>;
+  rightClick(x: number, y: number, options?: CallOptions): Promise<void>;
   scroll(point: CoordPoint, options: CallOptions & { direction: ScrollDirection; amount?: number }): Promise<void>;
   scroll(point: CoordPoint, direction: ScrollDirection, amount?: number, options?: CallOptions): Promise<void>;
   drag(options: CallOptions & { fromX: number; fromY: number; toX: number; toY: number }): Promise<void>;

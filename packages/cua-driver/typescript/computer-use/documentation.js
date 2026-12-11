@@ -2,11 +2,24 @@ import manifest from './interface.json' with { type: 'json' };
 
 const platformGuidance = {
   darwin: 'macOS: use application names, bundle IDs or absolute application paths.',
-  win32: 'Windows: use an exact application name or executable path. Input delivery is managed by the driver.',
-  linux: 'Linux: only X11 applications are supported. The server must inherit DISPLAY, XAUTHORITY and desktop accessibility bus variables.',
+  win32:
+    'Windows: use an exact application name or executable path. Use "CTRL" for standard shortcuts (e.g. ["CTRL", "S"], ["CTRL", "C"]); "CMD" maps to the Windows key. Input delivery is managed by the driver.',
+  linux:
+    'Linux: only X11 applications are supported. Use "CTRL" for standard shortcuts. The server must inherit DISPLAY, XAUTHORITY and desktop accessibility bus variables.',
 };
 
 export function documentation(platform = process.platform) {
+  const isMac = platform === 'darwin';
+  const isWin = platform === 'win32';
+  const modKey = isMac ? 'CMD' : 'CTRL';
+  const switchChord = isMac ? '["CMD","TAB"]' : '["ALT","TAB"]';
+  const exampleApp = isMac ? 'TextEdit' : isWin ? 'Notepad' : 'Text Editor';
+  const exampleSurface = isMac ? 'sheet' : 'dialog';
+  const exampleEnter = isMac ? 'Return' : 'Enter';
+  const spillReadHint = isWin
+    ? '`(await import("node:fs")).readFileSync(String.raw`<path>`, "utf8")`'
+    : '`(await import("node:fs")).readFileSync(path, "utf8")`';
+
   return [
     '## Computer Use JavaScript runtime',
     'Global `cua` is already loaded. Reuse handles and bindings across calls; top-level const/let/var bindings persist across cells and may be redeclared.',
@@ -42,7 +55,7 @@ export function documentation(platform = process.platform) {
     '  paste(text: string, options?: ActionOptions): Promise<void>;',
     '  selectText(element: number, text: string, options?: ActionOptions): Promise<void>;',
     '  pressKey(key: string, options?: ActionOptions & { modifiers?: string[] }): Promise<void>;',
-    '  hotkey(keys: string[], options?: ActionOptions): Promise<void>; // e.g. ["CMD", "S"]',
+    `  hotkey(keys: string[], options?: ActionOptions): Promise<void>; // e.g. ["${modKey}", "S"]`,
     '}',
     '',
     'interface Desktop {',
@@ -72,7 +85,7 @@ export function documentation(platform = process.platform) {
     '',
     '## Workflow',
     '- Bind each app once: `var app = await cua.getApp("Application");` — the first call automatically displays its full AX state without a screenshot. Reuse that handle variable in later cells. `await cua.getState()` displays application and window inventory.',
-    '- After performing UI actions, call `await app.getAXState()` (AX-only, no screenshot) to observe the updated UI. For token efficiency it automatically returns a compact diff of what changed. Prefer this default diff output; pass `{ disableDiffing: true }` (or `{ forceFull: true }`) only when you need a fresh full accessibility tree (for example, after a screenshot-only observation or when earlier element IDs scrolled out of context). If a very large tree is truncated inline, the footer gives the local file path to the full AX snapshot for on-demand reading with `fs.readFileSync(path)`.',
+    `- After performing UI actions, call \`await app.getAXState()\` (AX-only, no screenshot) to observe the updated UI. For token efficiency it automatically returns a compact diff of what changed. Prefer this default diff output; pass \`{ disableDiffing: true }\` (or \`{ forceFull: true }\`) only when you need a fresh full accessibility tree (for example, after a screenshot-only observation or when earlier element IDs scrolled out of context). If a very large tree is truncated inline, the footer gives the local file path to the full AX snapshot for on-demand reading with ${spillReadHint}.`,
     '- Prefer short numeric element IDs from the latest observation over coordinates whenever an accessibility element is available. Use `app.getScreenshot()` or `app.getAXStateAndScreenshot()` only when you need visual context or pixel coordinates because AX is insufficient. Coordinates `{x,y}` are pixels of this window\'s latest screenshot; take a new screenshot after a window resize, window switch, or display-scale change.',
     '- `app.getAXState()`, `app.getScreenshot()`, and `app.getAXStateAndScreenshot()` automatically wait for the UI to settle after actions — do not add `setTimeout` sleeps before observing. Batch deterministic actions and the final `await app.getAXState()` into one call.',
     '- For long async transitions (dialog opening, export finishing, text appearing), attach `waitFor` to an action — `await app.click(12, { waitFor: { text: "Saved" } })` — or call `await app.waitFor(...)`.',
@@ -81,7 +94,7 @@ export function documentation(platform = process.platform) {
     '- Persist until the request is fully completed end-to-end. Attempting an action is not completion: verify that the returned UI state visibly shows the requested result. If an action leaves the state unchanged, try another approach. Respond only after the requested state is visibly present, or explain a concrete blocker.',
     '',
     '## Desktop & Browser',
-    '- For an explicit foreground desktop task, call `await cua.desktop.getScreenshot()` first, then use `cua.desktop.click({x,y})`, `doubleClick`, `rightClick`, `scroll`, `drag`, `typeText`, `pressKey`, or `hotkey(["CMD","TAB"])`. Do NOT call `pressKey` while holding a key via `keyDown`; to hold a modifier during a click use `try { await cua.desktop.keyDown("shift"); await cua.desktop.click({x,y}); } finally { await cua.desktop.keyUp("shift"); }`.',
+    `- For an explicit foreground desktop task, call \`await cua.desktop.getScreenshot()\` first, then use \`cua.desktop.click({x,y})\`, \`doubleClick\`, \`rightClick\`, \`scroll\`, \`drag\`, \`typeText\`, \`pressKey\`, or \`hotkey(${switchChord})\`. Do NOT call \`pressKey\` while holding a key via \`keyDown\`; to hold a modifier during a click use \`try { await cua.desktop.keyDown("shift"); await cua.desktop.click({x,y}); } finally { await cua.desktop.keyUp("shift"); }\`.`,
     '- Browser: `var browser = await cua.getBrowser("Chrome")` displays its documentation and tabs; `var tab = await cua.getTab(tabId, { browser: "Chrome" })` or `cua.getTab({ url }, { browser: "Chrome" })` displays its DOM snapshot; `cua.createBrowserTab("Chrome", url)` opens a tab. Browser tabs keep their browser-use SDK handles (`browser.tabs/user`, `tab.playwright/cua/dom_cua`). Read the selected browser documentation before acting.',
     '',
     '## Output',
@@ -93,12 +106,12 @@ export function documentation(platform = process.platform) {
     '',
     '## Example',
     '```javascript',
-    'var app = await cua.getApp("TextEdit");',
-    'await app.hotkey(["CMD", "S"], { waitFor: { surface: "sheet" } });',
+    `var app = await cua.getApp("${exampleApp}");`,
+    `await app.hotkey(["${modKey}", "S"], { waitFor: { surface: "${exampleSurface}" } });`,
     'await app.getAXState();',
     '// Next cell after seeing [14] TextField "Save As":',
     'await app.setValue(14, "report.txt");',
-    'await app.pressKey("Return", { waitFor: { gone: { text: "Save As" } } });',
+    `await app.pressKey("${exampleEnter}", { waitFor: { gone: { text: "Save As" } } });`,
     'await app.getAXState();',
     '```',
   ].join('\n');

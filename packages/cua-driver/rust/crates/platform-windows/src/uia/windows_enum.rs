@@ -29,11 +29,9 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
-};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
+    IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
     IUIAutomationTogglePattern, TreeScope_Children, TreeScope_Subtree,
     UIA_AcceleratorKeyPropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
     UIA_HyperlinkControlTypeId, UIA_InvokePatternId, UIA_ListItemControlTypeId,
@@ -238,12 +236,13 @@ impl Drop for ComInit {
     }
 }
 
-/// Build an IUIAutomation instance after COM is initialized.
+/// Build an IUIAutomation instance after COM is initialized, preferring
+/// `CUIAutomation8` with bounded `IUIAutomation2` connection/transaction timeouts.
 fn get_uia() -> Option<IUIAutomation> {
-    match unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) } {
+    match unsafe { crate::uia::create_uia_automation() } {
         Ok(a) => Some(a),
         Err(e) => {
-            tracing::warn!(target: "uia_windows_enum", "CoCreateInstance(CUIAutomation) failed: {e}");
+            tracing::warn!(target: "uia_windows_enum", "create_uia_automation failed: {e}");
             None
         }
     }

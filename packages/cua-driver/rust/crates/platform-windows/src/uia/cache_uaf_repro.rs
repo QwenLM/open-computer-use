@@ -35,7 +35,10 @@
 //! releases → B dereferences) with channels instead of relying on luck, so
 //! BEFORE deterministically trips and AFTER deterministically survives.
 
-use super::{BoundElementCache, CacheKey, CachedSnapshot, ElementCache, SnapshotKind};
+use super::{
+    select_unique_refetch_index, BoundElementCache, CacheKey, CachedSnapshot, ElementCache,
+    ElementRefetchSignature, SnapshotKind,
+};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -130,6 +133,7 @@ fn snapshot_with(ptrs: Vec<usize>) -> CachedSnapshot {
         rects: vec![None; n],
         msaa_roles: vec![None; n],
         actions: vec![Vec::new(); n],
+        signatures: Vec::new(),
     }
 }
 
@@ -413,6 +417,43 @@ fn prefix_path_real_access_violation() {
 /// AFTER (control): the same poison-on-zero setup, but the retained guard keeps
 /// the refcount above zero during the dereference, so the vtable is never
 /// poisoned while in use. EXPECTED: clean exit, prints the survival line.
+#[test]
+fn dual_unique_refetch_requires_anchor_and_uniqueness_in_both_snapshots() {
+    let sig = |control_type: &str, name: Option<&str>, automation_id: Option<&str>| {
+        ElementRefetchSignature {
+            control_type: control_type.into(),
+            name: name.map(str::to_owned),
+            automation_id: automation_id.map(str::to_owned),
+        }
+    };
+    let old = vec![
+        sig("Edit", Some("Search"), Some("search-box")),
+        sig("Button", Some("Delete"), None),
+        sig("Button", Some("Delete"), None),
+        sig("Button", None, None),
+    ];
+    // Unique in both old and fresh -> resolves to new shifted index.
+    let fresh_ok = vec![
+        sig("Button", Some("Export"), None),
+        sig("Edit", Some("Search"), Some("search-box")),
+    ];
+    assert_eq!(select_unique_refetch_index(&old, 0, &fresh_ok), Some(1));
+    // Duplicate in old snapshot -> refused even if unique in fresh.
+    let fresh_single_del = vec![sig("Button", Some("Delete"), None)];
+    assert_eq!(select_unique_refetch_index(&old, 1, &fresh_single_del), None);
+    // Anonymous control (no anchor) -> always refused.
+    let fresh_anon = vec![sig("Button", None, None)];
+    assert_eq!(select_unique_refetch_index(&old, 3, &fresh_anon), None);
+    // Ambiguous in fresh snapshot -> refused.
+    let fresh_dup = vec![
+        sig("Edit", Some("Search"), Some("search-box")),
+        sig("Edit", Some("Search"), Some("search-box")),
+    ];
+    assert_eq!(select_unique_refetch_index(&old, 0, &fresh_dup), None);
+    // Missing from fresh snapshot -> refused.
+    assert_eq!(select_unique_refetch_index(&old, 0, &fresh_single_del), None);
+}
+
 #[test]
 #[ignore]
 fn fixed_path_no_access_violation() {

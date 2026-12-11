@@ -24,7 +24,9 @@
 use std::collections::HashSet;
 use std::sync::Mutex;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, TRUE};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetClassNameW, GetWindow, GetWindowRect, GetWindowTextLengthW,
     GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, GW_OWNER,
@@ -454,6 +456,12 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return TRUE;
     }
     let minimized = IsIconic(hwnd).0 != 0;
+    // Skip DWM-cloaked windows (suspended UWP frames, shell chrome, windows on
+    // other virtual desktops) while keeping explicitly minimized windows
+    // addressable so callers can restore them.
+    if !minimized && is_window_cloaked(hwnd) {
+        return TRUE;
+    }
 
     // Get pid.
     let mut pid: u32 = 0;
@@ -479,6 +487,19 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     });
 
     TRUE
+}
+
+fn is_window_cloaked(hwnd: HWND) -> bool {
+    unsafe {
+        let mut cloaked: u32 = 0;
+        let ok = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        ok.is_ok() && cloaked != 0
+    }
 }
 
 fn get_window_bounds(hwnd: HWND) -> (i32, i32, i32, i32) {
@@ -986,7 +1007,7 @@ pub fn resolve_uwp_host_window(app_pid: u32) -> Option<WindowInfo> {
     unsafe extern "system" fn frame_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let scan = &mut *(lparam.0 as *mut FrameScan);
 
-        if IsWindowVisible(hwnd).0 == 0 || IsIconic(hwnd).0 != 0 {
+        if IsWindowVisible(hwnd).0 == 0 || IsIconic(hwnd).0 != 0 || is_window_cloaked(hwnd) {
             return TRUE;
         }
         // Only ApplicationFrameHost frames host UWP CoreWindows; skip the rest

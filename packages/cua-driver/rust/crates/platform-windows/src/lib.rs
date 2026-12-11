@@ -79,7 +79,25 @@ mod uia_readback;
 #[cfg(target_os = "windows")]
 pub(crate) mod uia_worker;
 
+/// Ensure the host process opts into Per-Monitor V2 DPI awareness once at
+/// startup so SDK hosts without an application manifest (such as `node.exe`)
+/// observe physical pixels from Win32 geometry, capture, and input APIs.
+#[cfg(target_os = "windows")]
+pub fn ensure_dpi_awareness() {
+    static DPI_INIT: std::sync::Once = std::sync::Once::new();
+    DPI_INIT.call_once(|| {
+        use windows::Win32::UI::HiDpi::{
+            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        let _ = unsafe {
+            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+        };
+    });
+}
+
 pub fn register_tools() -> ToolRegistry {
+    #[cfg(target_os = "windows")]
+    ensure_dpi_awareness();
     tools::build_registry(false)
 }
 
@@ -96,6 +114,8 @@ pub fn register_tools_with_cursor_and_provider(
     cfg: cursor_overlay::CursorConfig,
     compat: bool,
 ) -> ToolRegistry {
+    #[cfg(target_os = "windows")]
+    ensure_dpi_awareness();
     if cfg.enabled {
         overlay::init(cfg.clone());
         overlay::run_on_thread();
