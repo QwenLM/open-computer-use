@@ -2,7 +2,7 @@
 
 Browser Use SDK and Chrome Native Messaging host, maintained in
 [Open Computer Use](https://github.com/QwenLM/open-computer-use). The public npm
-name remains `@qwen-code/browser-use`; this checkout contains version 0.30.0.
+name remains `@qwen-code/browser-use`; this checkout contains version 0.31.0.
 
 The SDK runs with Node.js 22 or later on macOS/Linux and the
 [Chrome extension](../chrome-extension/README.md). It uses the exact
