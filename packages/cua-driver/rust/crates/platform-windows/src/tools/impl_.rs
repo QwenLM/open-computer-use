@@ -94,7 +94,7 @@ fn resolve_onscreen_point_with_scroll(
     // remaining inside the outer HWND rectangle. UIA's IsOffscreen property is
     // authoritative for that case; without it a foreground tap can land on the
     // visible control covering the stale point (for example a bottom toolbar).
-    if let Some(retained) = element_cache.get_element_retained(pid, hwnd, idx) {
+    if let Some(retained) = element_cache.get_element_retained_or_refetch(pid, hwnd, idx) {
         if retained.is_uia() {
             let is_offscreen =
                 unsafe { crate::uia::scroll::element_is_offscreen(retained.as_ptr()) };
@@ -104,7 +104,9 @@ fn resolve_onscreen_point_with_scroll(
             if let Some((nx, ny)) = unsafe {
                 crate::uia::scroll::scroll_into_view_and_recenter(hwnd, retained.as_ptr())
             } {
-                if crate::input::point_in_window_bounds(hwnd, nx, ny) {
+                if crate::input::point_in_window_bounds(hwnd, nx, ny)
+                    && crate::input::point_on_virtual_desktop(nx, ny)
+                {
                     return Ok((nx, ny));
                 }
             }
@@ -160,6 +162,82 @@ fn minimized_element_refusal(
     })
 }
 
+fn desktop_hid_action_record() -> cua_driver_core::action_record::ActionExecutionRecord {
+    use cua_driver_core::action_record::{
+        ActionEffect, ActionExecutionRecord, ActionTransport, ActualDelivery, RequestedDelivery,
+    };
+    ActionExecutionRecord::builder(
+        ActionEffect::Unverifiable,
+        ActionTransport::WindowsSendInput,
+        RequestedDelivery::Foreground,
+    )
+    .actual_delivery(ActualDelivery::Foreground)
+    .build()
+    .expect("desktop hid action record is valid")
+}
+
+/// HRESULT for `UIA_E_ELEMENTNOTAVAILABLE` (`0x80040201`).
+const UIA_E_ELEMENTNOTAVAILABLE_CODE: u32 = 0x8004_0201;
+
+fn is_uia_element_not_available_hresult(code: windows::core::HRESULT) -> bool {
+    code.0 as u32 == UIA_E_ELEMENTNOTAVAILABLE_CODE
+}
+
+fn is_uia_element_not_available_error(error: &windows::core::Error) -> bool {
+    is_uia_element_not_available_hresult(error.code())
+}
+
+fn is_uia_element_not_available_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("0x80040201")
+        || lower.contains("uia_e_elementnotavailable")
+        || lower.contains("element not available")
+}
+
+fn element_stale_error(detail: impl Into<String>) -> ToolResult {
+    ToolResult::error(detail.into()).with_structured(json!({
+        "code": "element_stale",
+        "sent": false,
+    }))
+}
+
+/// Returns `true` when `inject_click_screen` refused BEFORE dispatching any
+/// pointer input (for example target occlusion or unsupported button), so the
+/// caller can surface `background_unavailable` (`sent: false`) and allow the
+/// runtime to escalate cleanly to foreground `SendInput`.
+fn is_background_injection_pre_send_refusal(cause: &str) -> bool {
+    let lower = cause.to_ascii_lowercase();
+    lower.contains("occluded") || lower.contains("supports left/right buttons only")
+}
+
+/// Map a failed background click injection to either a pre-send
+/// `background_unavailable` (`sent: false`) refusal — allowing
+/// `ComputerUseRuntime::act` to auto-escalate cleanly to foreground `SendInput`
+/// — or a post-attempt `background_unavailable_error_with_cause` error.
+fn background_click_injection_error(hwnd: u64, cause: String) -> ToolResult {
+    if is_background_injection_pre_send_refusal(&cause) {
+        crate::input::delivery::background_unavailable_error(
+            hwnd,
+            crate::input::delivery::EventKind::MouseClick,
+        )
+    } else {
+        crate::input::delivery::background_unavailable_error_with_cause(
+            hwnd,
+            crate::input::delivery::EventKind::MouseClick,
+            cause,
+        )
+    }
+}
+
+/// Returns `true` when the standard-user shell launch helper cannot be started
+/// from this elevated host process (e.g. an embedded SDK host or elevated CI
+/// runner without the driver's helper entry point).
+fn is_elevated_shell_helper_unavailable(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("cannot start its standard-user shell launch helper")
+        || lower.contains("could not start the standard-user launch helper")
+}
+
 fn supported_click_pattern<T>(
     result: windows::core::Result<T>,
 ) -> Result<Option<T>, ClickDispatchError> {
@@ -172,6 +250,11 @@ fn supported_click_pattern<T>(
                     == windows::Win32::UI::Accessibility::UIA_E_NOTSUPPORTED =>
         {
             Ok(None)
+        }
+        Err(error) if is_uia_element_not_available_error(&error) => {
+            Err(ClickDispatchError::Refusal(element_stale_error(format!(
+                "UIA element is no longer available (stale): {error}"
+            ))))
         }
         Err(error) => Err(ClickDispatchError::Refusal(
             ToolResult::error(format!("UIA pattern lookup failed before input: {error}"))
@@ -217,6 +300,99 @@ mod pending_click_tests {
             panic!("lookup failure must refuse before dispatch")
         };
         assert_eq!(result.structured_content.unwrap()["sent"], false);
+    }
+
+    #[test]
+    fn element_not_available_hresult_maps_to_element_stale() {
+        let stale_hr = windows::core::HRESULT(super::UIA_E_ELEMENTNOTAVAILABLE_CODE as i32);
+        let Err(super::ClickDispatchError::Refusal(result)) =
+            supported_click_pattern::<i32>(Err(windows::core::Error::from_hresult(stale_hr)))
+        else {
+            panic!("UIA_E_ELEMENTNOTAVAILABLE must refuse with element_stale");
+        };
+        let structured = result.structured_content.expect("structured error");
+        assert_eq!(structured["code"], "element_stale");
+        assert_eq!(structured["sent"], false);
+        assert!(super::is_uia_element_not_available_message(
+            "UIA ScrollPattern unavailable: (0x80040201)"
+        ));
+        assert!(!super::is_uia_element_not_available_message("E_FAIL"));
+    }
+
+    #[test]
+    fn desktop_hid_action_record_uses_windows_send_input_foreground() {
+        let record = super::desktop_hid_action_record();
+        assert_eq!(
+            record.transport,
+            cua_driver_core::action_record::ActionTransport::WindowsSendInput
+        );
+        assert_eq!(
+            record.actual_delivery,
+            Some(cua_driver_core::action_record::ActualDelivery::Foreground)
+        );
+        assert!(record.validate().is_ok());
+    }
+
+    #[test]
+    fn classifies_elevated_shell_helper_unavailability_and_presend_occlusion() {
+        assert!(super::is_elevated_shell_helper_unavailable(
+            "The Driver is elevated and this process cannot start its standard-user shell launch helper"
+        ));
+        assert!(!super::is_elevated_shell_helper_unavailable(
+            "ShellExecuteExW failed: file not found"
+        ));
+        assert!(super::is_background_injection_pre_send_refusal(
+            "background coordinate injection cannot reach this target — it is occluded by another window"
+        ));
+        assert!(super::is_background_injection_pre_send_refusal(
+            "background injection supports left/right buttons only (got \"middle\")"
+        ));
+        assert!(!super::is_background_injection_pre_send_refusal(
+            "blocked by UIPI higher-integrity target"
+        ));
+    }
+
+    #[test]
+    fn paste_action_record_reports_foreground_send_input_without_false_advisory() {
+        use cua_driver_core::action_record::{
+            ActionEffect, ActionTransport, ActualDelivery, RequestedDelivery,
+        };
+        let dispatched = super::paste_action_record(true);
+        assert_eq!(dispatched.effect, ActionEffect::Unverifiable);
+        assert_eq!(dispatched.transport, ActionTransport::WindowsSendInput);
+        assert_eq!(dispatched.requested_delivery, RequestedDelivery::Foreground);
+        assert_eq!(dispatched.actual_delivery, Some(ActualDelivery::Foreground));
+        assert!(!dispatched.evidence.is_empty());
+        assert!(dispatched.validate().is_ok());
+
+        let refused = super::paste_action_record(false);
+        assert_eq!(refused.effect, ActionEffect::Refused);
+        assert_eq!(refused.transport, ActionTransport::WindowsSendInput);
+        assert_eq!(refused.actual_delivery, None);
+        assert!(refused.evidence.is_empty());
+        assert!(refused.validate().is_ok());
+    }
+
+    #[test]
+    fn tree_has_document_node_detects_chromium_web_content() {
+        let chrome_shell = vec![crate::uia::UiaNode {
+            control_type: "Pane".into(),
+            ..Default::default()
+        }];
+        assert!(!super::tree_has_document_node(&chrome_shell));
+
+        let with_doc = vec![crate::uia::UiaNode {
+            control_type: "Document".into(),
+            ..Default::default()
+        }];
+        assert!(super::tree_has_document_node(&with_doc));
+
+        let with_web = vec![crate::uia::UiaNode {
+            control_type: "Button".into(),
+            in_web_content: true,
+            ..Default::default()
+        }];
+        assert!(super::tree_has_document_node(&with_web));
     }
 
     #[test]
@@ -272,8 +448,7 @@ fn bitmap_to_screen(hwnd: u64, px: i32, py: i32) -> (i32, i32) {
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
     use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
-    // Keep this constant in sync with `capture::DWM_CROP_INSET_PX`.
-    const DWM_CROP_INSET_PX: i32 = 1;
+    let inset = crate::capture::DWM_CROP_INSET_PX;
     let h = HWND(hwnd as *mut _);
     unsafe {
         let mut dwm = RECT::default();
@@ -284,10 +459,7 @@ fn bitmap_to_screen(hwnd: u64, px: i32, py: i32) -> (i32, i32) {
             std::mem::size_of::<RECT>() as u32,
         );
         if hr.is_ok() {
-            return (
-                dwm.left + DWM_CROP_INSET_PX + px,
-                dwm.top + DWM_CROP_INSET_PX + py,
-            );
+            return (dwm.left + inset + px, dwm.top + inset + py);
         }
         // Fallback path — capture also keeps the full bitmap when DWM
         // bounds aren't available, so the bitmap origin IS GetWindowRect
@@ -882,6 +1054,31 @@ impl Tool for ListAppsTool {
                 std::collections::HashSet::new();
             let mut out: Vec<serde_json::Value> = Vec::new();
 
+            // Multi-process apps (Electron/Chromium/WebView2) often own visible
+            // top-level HWNDs across multiple PIDs with the exact same executable.
+            // Emitting one running entry per PID produces duplicate app identities
+            // that cannot be disambiguated by name or absolute path. Fold running
+            // PIDs that resolve to the same app identity onto their primary PID
+            // (foreground > titled non-minimized > largest visible window area).
+            let mut pid_rank: std::collections::HashMap<u32, (bool, bool, bool, i64)> =
+                std::collections::HashMap::new();
+            for w in &wins {
+                let has_title = !w.title.trim().is_empty();
+                let visible_unmin = !w.minimized && w.is_on_screen;
+                let area = i64::from(w.width.max(0)) * i64::from(w.height.max(0));
+                let candidate = (w.pid == foreground_pid, has_title && visible_unmin, visible_unmin, area);
+                pid_rank
+                    .entry(w.pid)
+                    .and_modify(|best| {
+                        if candidate > *best {
+                            *best = candidate;
+                        }
+                    })
+                    .or_insert(candidate);
+            }
+            let mut best_by_app_key: std::collections::HashMap<(Option<usize>, String), (usize, (bool, bool, bool, i64))> =
+                std::collections::HashMap::new();
+
             for &pid in &running_pids {
                 let name = pid_to_name.get(&pid).cloned().unwrap_or_else(|| "<unknown>".into());
                 let key = name.to_ascii_lowercase();
@@ -901,7 +1098,7 @@ impl Tool for ListAppsTool {
                     }
                     None => (name, None, None, Some("desktop".to_owned()), None),
                 };
-                out.push(json!({
+                let entry = json!({
                     "pid":         pid,
                     "bundle_id":   bundle_id,
                     "name":        display_name,
@@ -911,7 +1108,22 @@ impl Tool for ListAppsTool {
                     "launch_path": launch_path,
                     "last_used":   last_used,
                     "windows":     Vec::<serde_json::Value>::new(),
-                }));
+                });
+                let rank = pid_rank
+                    .get(&pid)
+                    .copied()
+                    .unwrap_or((pid == foreground_pid, false, false, 0));
+                let dedup_key = (merged, key);
+                if let Some((existing_idx, existing_rank)) = best_by_app_key.get_mut(&dedup_key) {
+                    if rank > *existing_rank {
+                        out[*existing_idx] = entry;
+                        *existing_rank = rank;
+                    }
+                } else {
+                    let out_idx = out.len();
+                    out.push(entry);
+                    best_by_app_key.insert(dedup_key, (out_idx, rank));
+                }
             }
             for (i, app) in installed.iter().enumerate() {
                 if consumed_installed.contains(&i) { continue }
@@ -1233,6 +1445,12 @@ impl Drop for PendingUiaTree {
     }
 }
 
+fn tree_has_document_node(nodes: &[crate::uia::UiaNode]) -> bool {
+    nodes
+        .iter()
+        .any(|node| node.control_type.eq_ignore_ascii_case("Document") || node.in_web_content)
+}
+
 pub struct GetWindowStateTool {
     state: Arc<ToolState>,
 }
@@ -1526,11 +1744,12 @@ impl Tool for GetWindowStateTool {
         let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
         let collect_runtime_ids = revision_request_for_capture.is_some();
         let include_accessibility = args["include_accessibility"] != false;
+        let readiness_deadline = cua_driver_core::tool::current_ax_readiness_deadline();
         let mut tree_task = tokio::task::spawn_blocking(move || {
             if !include_accessibility {
                 return None;
             }
-            Some(PendingUiaTree(crate::uia::walk_tree_bounded_with_progress(
+            let mut tree = PendingUiaTree(crate::uia::walk_tree_bounded_with_progress(
                 hwnd,
                 tree_query.as_deref(),
                 max_elements,
@@ -1539,9 +1758,45 @@ impl Tool for GetWindowStateTool {
                 &mut |node, line| {
                     let _ = progress_tx.send((node.depth, node, line));
                 },
-            )))
+            ));
+            // Cold Chromium/Electron UIA wakeup: the first UIA walk activates
+            // Chromium's accessibility tree lazily and may return only the
+            // chrome shell (0 Document nodes). When the caller provided an AX
+            // readiness budget, poll up to twice (80 ms sleep) until the
+            // deadline expires so the first observation returns the live web tree.
+            if let Some(deadline) = readiness_deadline {
+                if crate::input::is_chromium_target_window(hwnd)
+                    && !tree_has_document_node(&tree.0.nodes)
+                {
+                    for _ in 0..2 {
+                        let now = std::time::Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let wait = std::time::Duration::from_millis(80)
+                            .min(deadline.saturating_duration_since(now));
+                        std::thread::sleep(wait);
+                        let retry = PendingUiaTree(crate::uia::walk_tree_bounded_with_progress(
+                            hwnd,
+                            tree_query.as_deref(),
+                            max_elements,
+                            max_depth,
+                            collect_runtime_ids,
+                            &mut |_, _| {},
+                        ));
+                        let has_doc = tree_has_document_node(&retry.0.nodes);
+                        if has_doc || retry.0.nodes.len() > tree.0.nodes.len() {
+                            tree = retry;
+                        }
+                        if has_doc {
+                            break;
+                        }
+                    }
+                }
+            }
+            Some(tree)
         });
-        let tree_deadline = tokio::time::sleep(std::time::Duration::from_secs(4));
+        let tree_deadline = tokio::time::sleep(std::time::Duration::from_secs(8));
         tokio::pin!(tree_deadline);
         let mut partial_nodes = Vec::new();
         let mut partial_lines = Vec::new();
@@ -2765,10 +3020,19 @@ impl Tool for LaunchAppTool {
         } else {
             // Legacy ShellExecuteExW path — unchanged behavior for plain
             // Win32 apps and for callers passing an explicit `path` /
-            // `launch_path`.
+            // `launch_path`. Prefer standard-user de-elevation when available;
+            // if the host runs elevated without a usable de-elevation token or
+            // shell helper (common in embedded SDK hosts and CI sandboxes),
+            // fall back cleanly to launching with the current process token.
             let launch_token = match crate::standard_user_launch::app_launch_token() {
                 Ok(token) => token,
-                Err(message) => return ToolResult::error(message),
+                Err(message) => {
+                    tracing::warn!(
+                        target: "launch_app",
+                        "standard-user launch token unavailable ({message}); falling back to direct launch"
+                    );
+                    crate::standard_user_launch::AppLaunchToken::Driver
+                }
             };
             let urls_clone = urls.clone();
             let target_for_shell = target_file_opt.clone();
@@ -2812,6 +3076,42 @@ impl Tool for LaunchAppTool {
                     urls_clone.first().map(|s| s.as_str()).unwrap_or("")
                 });
                 let args_w = to_wide(&extra_for_shell);
+
+                let shell_execute_direct = |file_wide: &[u16],
+                                            args_wide: &[u16],
+                                            has_args: bool,
+                                            capture_pid: bool|
+                 -> anyhow::Result<u32> {
+                    let mut info = SHELLEXECUTEINFOW {
+                        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                        fMask: if capture_pid {
+                            SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI
+                        } else {
+                            SEE_MASK_FLAG_NO_UI
+                        },
+                        lpVerb: PCWSTR(op_w.as_ptr()),
+                        lpFile: PCWSTR(file_wide.as_ptr()),
+                        lpParameters: if has_args {
+                            PCWSTR(args_wide.as_ptr())
+                        } else {
+                            PCWSTR::null()
+                        },
+                        nShow: n_show_for_shell,
+                        ..Default::default()
+                    };
+                    unsafe {
+                        ShellExecuteExW(&mut info)?;
+                    }
+                    if capture_pid && !info.hProcess.is_invalid() {
+                        let p = unsafe { GetProcessId(info.hProcess) };
+                        unsafe {
+                            let _ = CloseHandle(info.hProcess);
+                        }
+                        Ok(p)
+                    } else {
+                        Ok(0)
+                    }
+                };
 
                 use crate::standard_user_launch::AppLaunchToken;
                 let pid = if direct_minimized_exe {
@@ -2863,40 +3163,30 @@ impl Tool for LaunchAppTool {
                         .as_deref()
                         .or_else(|| urls_clone.first().map(String::as_str))
                         .unwrap_or("");
-                    crate::standard_user_launch::shell_execute(
+                    match crate::standard_user_launch::shell_execute(
                         token,
                         file,
                         &extra_for_shell,
                         n_show_for_shell,
                         std::time::Duration::from_secs(10),
-                    )
-                    .map_err(anyhow::Error::msg)?
-                } else {
-                    let mut info = SHELLEXECUTEINFOW {
-                        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-                        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI,
-                        lpVerb: PCWSTR(op_w.as_ptr()),
-                        lpFile: PCWSTR(file_w.as_ptr()),
-                        lpParameters: if extra_for_shell.is_empty() {
-                            PCWSTR::null()
-                        } else {
-                            PCWSTR(args_w.as_ptr())
-                        },
-                        nShow: n_show_for_shell,
-                        ..Default::default()
-                    };
-                    unsafe {
-                        ShellExecuteExW(&mut info)?;
-                    }
-                    if !info.hProcess.is_invalid() {
-                        let p = unsafe { GetProcessId(info.hProcess) };
-                        unsafe {
-                            let _ = CloseHandle(info.hProcess);
+                    ) {
+                        Ok(p) => p,
+                        Err(err) if is_elevated_shell_helper_unavailable(&err) => {
+                            tracing::warn!(
+                                target: "launch_app",
+                                "{err}; falling back to direct ShellExecuteExW"
+                            );
+                            shell_execute_direct(
+                                &file_w,
+                                &args_w,
+                                !extra_for_shell.is_empty(),
+                                true,
+                            )?
                         }
-                        p
-                    } else {
-                        0
+                        Err(err) => return Err(anyhow::Error::msg(err)),
                     }
+                } else {
+                    shell_execute_direct(&file_w, &args_w, !extra_for_shell.is_empty(), true)?
                 };
 
                 // Open any additional URLs in the default browser (no focus
@@ -2908,27 +3198,22 @@ impl Tool for LaunchAppTool {
                 let first_unopened_url = first_unopened_shell_url_index(target_for_shell.is_some());
                 for url in &urls_clone[first_unopened_url.min(urls_clone.len())..] {
                     if let AppLaunchToken::StandardUser(token) = &launch_token {
-                        let _ = crate::standard_user_launch::shell_execute(
+                        match crate::standard_user_launch::shell_execute(
                             token,
                             url,
                             "",
                             n_show_for_shell,
                             std::time::Duration::from_secs(10),
-                        );
-                        continue;
+                        ) {
+                            Ok(_) => continue,
+                            Err(err) if is_elevated_shell_helper_unavailable(&err) => {
+                                // Fall through to direct ShellExecuteExW below.
+                            }
+                            Err(_) => continue,
+                        }
                     }
                     let file = to_wide(url);
-                    let mut url_info = SHELLEXECUTEINFOW {
-                        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-                        fMask: SEE_MASK_FLAG_NO_UI,
-                        lpVerb: PCWSTR(op_w.as_ptr()),
-                        lpFile: PCWSTR(file.as_ptr()),
-                        nShow: n_show_for_shell,
-                        ..Default::default()
-                    };
-                    unsafe {
-                        let _ = ShellExecuteExW(&mut url_info);
-                    }
+                    let _ = shell_execute_direct(&file, &[], false, false);
                 }
 
                 Ok(pid)
@@ -3558,6 +3843,7 @@ impl Tool for ClickTool {
                     ))
                     // SendInput dispatched but is not driver-verifiable (no read-back).
                     .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" }))
+                    .with_action_record(desktop_hid_action_record())
                 }
                 Ok(Err(e)) => ToolResult::error(e.to_string()),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
@@ -3768,12 +4054,19 @@ impl Tool for ClickTool {
                 .await;
                 let half = if want_expand { "dropdown" } else { "press" };
                 return match send_result {
-                    Ok(Ok(())) => ToolResult::text(format!(
-                        "✅ Performed SendInput click on MSAA [{idx}] {half} half at ({tx},{ty})."
-                    ))
-                    .with_structured(
-                        json!({ "path": "msaa", "verified": false, "effect": "unverifiable" }),
-                    ),
+                    Ok(Ok(())) => {
+                        let result = ToolResult::text(format!(
+                            "✅ Performed SendInput click on MSAA [{idx}] {half} half at ({tx},{ty})."
+                        ))
+                        .with_structured(
+                            json!({ "path": "msaa", "verified": false, "effect": "unverifiable" }),
+                        );
+                        if activate {
+                            result.with_action_record(desktop_hid_action_record())
+                        } else {
+                            result
+                        }
+                    }
                     Ok(Err(e)) => ToolResult::error(e.to_string()),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
@@ -3822,15 +4115,16 @@ impl Tool for ClickTool {
                     };
 
                     let retained = element_cache
-                        .get_element_retained(pid, hwnd, idx)
+                        .get_element_retained_or_refetch(pid, hwnd, idx)
                         .ok_or_else(|| {
                             anyhow::anyhow!("element [{idx}] is not in the UIA cache")
                         })?;
                     if !retained.is_uia() {
                         anyhow::bail!("element [{idx}] is not a UIA element");
                     }
-                    let element =
-                        unsafe { IUIAutomationElement::from_raw(retained.as_ptr() as *mut _) };
+                    let element = std::mem::ManuallyDrop::new(unsafe {
+                        IUIAutomationElement::from_raw(retained.as_ptr() as *mut _)
+                    });
                     let pattern = unsafe {
                         element
                             .GetCurrentPattern(UIA_ExpandCollapsePatternId)
@@ -3843,7 +4137,6 @@ impl Tool for ClickTool {
                         crate::uia::fg_bypass::run_with_uwp_bypass(hwnd as isize, || unsafe {
                             pattern.Expand()
                         });
-                    std::mem::forget(element);
                     result.map_err(|error| anyhow::anyhow!("ExpandCollapse.Expand failed: {error}"))
                 })
                 .await;
@@ -3852,6 +4145,9 @@ impl Tool for ClickTool {
                         "✅ Expanded UIA element [{idx}] via ExpandCollapsePattern."
                     ))
                     .with_structured(json!({ "path": "uia_expand_collapse", "verified": false, "effect": "unverifiable" })),
+                    Ok(Err(error)) if is_uia_element_not_available_message(&error.to_string()) => {
+                        element_stale_error(error.to_string())
+                    }
                     Ok(Err(error)) => ToolResult::error(error.to_string()),
                     Err(error) => ToolResult::error(format!("Task error: {error}")),
                 };
@@ -3872,7 +4168,7 @@ impl Tool for ClickTool {
                 // to scroll itself into view before trusting that rectangle.
                 let (cx, cy) = if !modifiers.is_empty() {
                     element_cache
-                        .get_element_retained(pid, hwnd, idx)
+                        .get_element_retained_or_refetch(pid, hwnd, idx)
                         .and_then(|retained| {
                             retained.is_uia().then(|| unsafe {
                                 crate::uia::scroll::scroll_into_view_and_recenter(
@@ -3911,7 +4207,8 @@ impl Tool for ClickTool {
                     Ok(Ok(())) => ToolResult::text(format!(
                         "✅ Performed SendInput click on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
                     ))
-                    .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" })),
+                    .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" }))
+                    .with_action_record(desktop_hid_action_record()),
                     Ok(Err(e)) => ToolResult::error(e.to_string()),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
@@ -3935,34 +4232,6 @@ impl Tool for ClickTool {
                 {
                     return r;
                 }
-            }
-            // Chromium's UIA Invoke raises a fully occluded renderer, while a
-            // targeted PostMessage left click reaches the renderer without
-            // changing foreground, z-order, or the real cursor. Keep AX for
-            // target resolution and use the posted-message transport only for
-            // the empirically verified single-left-click shape.
-            if delivery == DeliveryMode::Background
-                && btn == "left"
-                && count == 1
-                && crate::input::is_chromium_target_window(hwnd)
-            {
-                let posted = tokio::task::spawn_blocking(move || {
-                    crate::input::post_click_screen(hwnd, cx, cy, count, &btn)
-                })
-                .await;
-                return match posted {
-                    Ok(Ok(())) => ToolResult::text(format!(
-                        "✅ Posted click on Chromium element [{idx}] at screen ({cx},{cy}) \
-                         (background, no foreground swap)."
-                    ))
-                    .with_structured(json!({
-                        "path": "post_message",
-                        "verified": false,
-                        "effect": "unverifiable"
-                    })),
-                    Ok(Err(error)) => ToolResult::error(error.to_string()),
-                    Err(error) => ToolResult::error(format!("Task error: {error}")),
-                };
             }
             // Try UIA Invoke first (it works for UWP / modern XAML / web
             // content where PostMessage(WM_LBUTTONDOWN) hits the outer
@@ -4020,7 +4289,7 @@ impl Tool for ClickTool {
                         // lives to the end of this `if let` block, past every UIA
                         // pattern dispatch below; its Release fires when it drops.
                         if let Some(element_guard) =
-                            element_cache.get_element_retained(pid, hwnd, idx)
+                            element_cache.get_element_retained_or_refetch(pid, hwnd, idx)
                         {
                             let ptr = element_guard.as_ptr();
                             use windows::core::Interface;
@@ -4060,6 +4329,13 @@ impl Tool for ClickTool {
                                         inv.Invoke()
                                     },
                                 );
+                                if let Err(ref err) = outcome {
+                                    if is_uia_element_not_available_error(err) {
+                                        return Err(ClickDispatchError::Refusal(element_stale_error(
+                                            format!("UIA Invoke failed: element [{idx}] is stale: {err}"),
+                                        )));
+                                    }
+                                }
                                 return Ok(uia_click_ack(outcome, "Invoke", idx, cx, cy));
                             }
                             if let Some(tg) = supported_click_pattern(
@@ -4075,6 +4351,13 @@ impl Tool for ClickTool {
                                         tg.Toggle()
                                     },
                                 );
+                                if let Err(ref err) = outcome {
+                                    if is_uia_element_not_available_error(err) {
+                                        return Err(ClickDispatchError::Refusal(element_stale_error(
+                                            format!("UIA Toggle failed: element [{idx}] is stale: {err}"),
+                                        )));
+                                    }
+                                }
                                 return Ok(uia_click_ack(outcome, "Toggle", idx, cx, cy));
                             }
                             if let Some(si) = supported_click_pattern(
@@ -4091,6 +4374,13 @@ impl Tool for ClickTool {
                                         si.Select()
                                     },
                                 );
+                                if let Err(ref err) = outcome {
+                                    if is_uia_element_not_available_error(err) {
+                                        return Err(ClickDispatchError::Refusal(element_stale_error(
+                                            format!("UIA SelectionItem.Select failed: element [{idx}] is stale: {err}"),
+                                        )));
+                                    }
+                                }
                                 return Ok(uia_click_ack(
                                     outcome,
                                     "SelectionItem.Select",
@@ -4113,6 +4403,13 @@ impl Tool for ClickTool {
                                         ec.Expand()
                                     },
                                 );
+                                if let Err(ref err) = outcome {
+                                    if is_uia_element_not_available_error(err) {
+                                        return Err(ClickDispatchError::Refusal(element_stale_error(
+                                            format!("UIA ExpandCollapse.Expand failed: element [{idx}] is stale: {err}"),
+                                        )));
+                                    }
+                                }
                                 return Ok(uia_click_ack(
                                     outcome,
                                     "ExpandCollapse.Expand",
@@ -4207,11 +4504,7 @@ impl Tool for ClickTool {
                     if e.to_string().contains("__CUA_BG_UNAVAILABLE_CLICK__") =>
                 {
                     let cause = e.to_string().replace("__CUA_BG_UNAVAILABLE_CLICK__", "");
-                    crate::input::delivery::background_unavailable_error_with_cause(
-                        hwnd,
-                        EventKind::MouseClick,
-                        cause,
-                    )
+                    background_click_injection_error(hwnd, cause)
                 }
                 Ok(Err(ClickDispatchError::Failure(e))) => ToolResult::error(e.to_string()),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
@@ -4303,6 +4596,7 @@ impl Tool for ClickTool {
                             "✅ Sent {click_word} via SendInput to pid {pid} at ({sx},{sy}) (delivery_mode:foreground)."
                         ))
                         .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" }))
+                        .with_action_record(desktop_hid_action_record())
                     }
                     Ok(Err(e)) => ToolResult::error(e.to_string()),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
@@ -4322,36 +4616,11 @@ impl Tool for ClickTool {
                     return r;
                 }
             }
-            // Match the AX-addressed Chromium route above: the point remains
-            // PX-resolved, but transport uses the background-safe posted
-            // message path proven against the fully occluded fixture.
-            if delivery == DeliveryMode::Background
-                && btn == "left"
-                && count == 1
-                && crate::input::is_chromium_target_window(hwnd)
-            {
-                let posted = tokio::task::spawn_blocking(move || {
-                    crate::input::post_click_screen(hwnd, sx_i, sy_i, count, &btn)
-                })
-                .await;
-                return match posted {
-                    Ok(Ok(())) => ToolResult::text(format!(
-                        "✅ Posted click to Chromium pid {pid} at ({sx},{sy}) \
-                         (background, no foreground swap)."
-                    ))
-                    .with_structured(json!({
-                        "path": "post_message",
-                        "verified": false,
-                        "effect": "unverifiable"
-                    })),
-                    Ok(Err(error)) => ToolResult::error(error.to_string()),
-                    Err(error) => ToolResult::error(format!("Task error: {error}")),
-                };
-            }
-            // As above, bypass Chromium's false-positive UIA Invoke and use
-            // the coordinate actuator before attempting any accessibility hit
-            // test. The actuator itself distinguishes visible delivery from a
-            // fully occluded structured refusal.
+            // As above, bypass Chromium's false-positive UIA Invoke and avoid
+            // PostMessageW (which drops clicks on Chromium/Electron); use the
+            // coordinate actuator when unoccluded or return
+            // `background_unavailable` (`sent: false`) on pre-send refusal so
+            // the runtime cleanly escalates to foreground SendInput.
             if delivery == DeliveryMode::Background && crate::input::is_chromium_target_window(hwnd)
             {
                 let btn2 = btn.clone();
@@ -4364,11 +4633,7 @@ impl Tool for ClickTool {
                         "✅ Injected click to pid {pid} at ({sx},{sy}) (background, no foreground swap)."
                     ))
                     .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" })),
-                    Ok(Err(error)) => crate::input::delivery::background_unavailable_error_with_cause(
-                        hwnd,
-                        EventKind::MouseClick,
-                        error.to_string(),
-                    ),
+                    Ok(Err(error)) => background_click_injection_error(hwnd, error.to_string()),
                     Err(error) => ToolResult::error(format!("Task error: {error}")),
                 };
             }
@@ -4416,11 +4681,7 @@ impl Tool for ClickTool {
                         "✅ Injected click to pid {pid} at ({sx},{sy}) (background, no foreground swap)."
                     ))
                     .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" })),
-                    Ok(Err(error)) => crate::input::delivery::background_unavailable_error_with_cause(
-                        hwnd,
-                        EventKind::MouseClick,
-                        error.to_string(),
-                    ),
+                    Ok(Err(error)) => background_click_injection_error(hwnd, error.to_string()),
                     Err(error) => ToolResult::error(format!("Task error: {error}")),
                 };
             }
@@ -4599,7 +4860,9 @@ fn focus_cached_element_for_foreground(
     }
 
     if let Some((x, y)) = click_point {
-        crate::input::send_click_synthesized_active_mods(hwnd, x, y, 1, "left", &[])?;
+        // Already inside `with_confirmed_foreground` on this thread — use the
+        // unlocked helper to avoid self-deadlocking on `FOREGROUND_TRANSACTION`.
+        crate::input::send_click_synthesized_already_foreground(hwnd, x, y, 1, "left", &[])?;
         if wait_for_cached_element_keyboard_focus(
             &element_cache,
             pid,
@@ -4710,7 +4973,8 @@ impl Tool for TypeTextTool {
                 .with_structured(json!({
                     "scope": "desktop", "path": "SendInput", "characters": text_len,
                     "effect": "unverifiable"
-                })),
+                }))
+                .with_action_record(desktop_hid_action_record()),
                 Ok(Err(error)) => ToolResult::error(error.to_string()),
                 Err(error) => ToolResult::error(format!("desktop type task failed: {error}")),
             };
@@ -4936,7 +5200,11 @@ impl Tool for TypeTextTool {
                     // driver can't confirm the effect → unverifiable. No escalation:
                     // foreground IS the escalated rung (mirrors macOS PATH_KEY_EVENTS_FG).
                     "effect": "unverifiable",
-                })),
+                }))
+                .with_action_record(desktop_hid_action_record()),
+                Ok(Err(e)) if is_uia_element_not_available_message(&e.to_string()) => {
+                    element_stale_error(e.to_string())
+                }
                 Ok(Err(e)) => ToolResult::error(e.to_string()),
                 Err(e)     => ToolResult::error(format!("Task error: {e}")),
             };
@@ -4982,48 +5250,80 @@ impl Tool for TypeTextTool {
             let idx = idx as usize;
             let text_for_uia = text.clone();
             let cache_for_write = element_cache.clone();
+            enum UiaTypeOutcome {
+                Wrote(String, String),
+                Stale(String),
+                Unavailable,
+            }
             let set_result = tokio::task::spawn_blocking(move || {
                 // Retain the element from its bound snapshot so a concurrent
                 // get_window_state snapshot-replace on the same (pid, hwnd)
                 // can't Release it to zero while this SetValue is in flight.
                 // The guard is held for the whole closure.
-                let element_guard = cache_for_write.get_element_retained(pid, hwnd, idx)?;
+                let Some(element_guard) =
+                    cache_for_write.get_element_retained_or_refetch(pid, hwnd, idx)
+                else {
+                    return UiaTypeOutcome::Unavailable;
+                };
                 let ptr = element_guard.as_ptr();
                 use windows::core::{Interface, BSTR};
                 use windows::Win32::UI::Accessibility::{
                     IUIAutomationElement, IUIAutomationValuePattern, UIA_ValuePatternId,
                 };
-                let elem: IUIAutomationElement =
-                    unsafe { IUIAutomationElement::from_raw(ptr as *mut _) };
-                let result = (|| -> anyhow::Result<(String, String)> {
-                    let pattern = unsafe { elem.GetCurrentPattern(UIA_ValuePatternId) }?;
-                    let vp: IUIAutomationValuePattern = pattern.cast()?;
-                    // Shield the SetValue against host self-foreground. A
-                    // Chromium/Electron (or XAML) ValuePattern.SetValue handler
-                    // calls SetForegroundWindow(self), which WS_EX_NOACTIVATE
-                    // does NOT stop; the EnableWindow shield does (disabled
-                    // top-level can't be foregrounded) while the a11y-channel
-                    // SetValue still lands. Same fix as the UIA Invoke path.
-                    crate::uia::fg_bypass::run_with_uwp_bypass(hwnd as isize, || unsafe {
-                        // ValuePattern has no caret/selection insertion API. Preserve
-                        // the current document and append as the deterministic
-                        // background fallback; replacing the whole value violates
-                        // type_text's insertion contract for editors.
-                        let current = vp
-                            .CurrentValue()
-                            .map(|value| value.to_string())
-                            .unwrap_or_default();
-                        let inserted = format!("{current}{text_for_uia}");
-                        vp.SetValue(&BSTR::from(inserted.as_str()))?;
-                        Ok((current, inserted))
-                    })
-                })()
-                .ok();
-                std::mem::forget(elem);
-                result
+                let elem = std::mem::ManuallyDrop::new(unsafe {
+                    IUIAutomationElement::from_raw(ptr as *mut _)
+                });
+                let outcome = match unsafe { elem.GetCurrentPattern(UIA_ValuePatternId) } {
+                    Err(err) if is_uia_element_not_available_error(&err) => {
+                        UiaTypeOutcome::Stale(format!("UIA element [{idx}] is stale: {err}"))
+                    }
+                    Err(_) => UiaTypeOutcome::Unavailable,
+                    Ok(pattern) => match pattern.cast::<IUIAutomationValuePattern>() {
+                        Err(_) => UiaTypeOutcome::Unavailable,
+                        Ok(vp) => {
+                            // Shield the SetValue against host self-foreground. A
+                            // Chromium/Electron (or XAML) ValuePattern.SetValue handler
+                            // calls SetForegroundWindow(self), which WS_EX_NOACTIVATE
+                            // does NOT stop; the EnableWindow shield does (disabled
+                            // top-level can't be foregrounded) while the a11y-channel
+                            // SetValue still lands. Same fix as the UIA Invoke path.
+                            let write_res = crate::uia::fg_bypass::run_with_uwp_bypass(
+                                hwnd as isize,
+                                || unsafe {
+                                    // ValuePattern has no caret/selection insertion API. Preserve
+                                    // the current document and append as the deterministic
+                                    // background fallback; replacing the whole value violates
+                                    // type_text's insertion contract for editors.
+                                    let current = vp
+                                        .CurrentValue()
+                                        .map(|value| value.to_string())
+                                        .unwrap_or_default();
+                                    let inserted = format!("{current}{text_for_uia}");
+                                    vp.SetValue(&BSTR::from(inserted.as_str()))?;
+                                    Ok::<(String, String), windows::core::Error>((current, inserted))
+                                },
+                            );
+                            match write_res {
+                                Ok((before, expected)) => UiaTypeOutcome::Wrote(before, expected),
+                                Err(err) if is_uia_element_not_available_error(&err) => {
+                                    UiaTypeOutcome::Stale(format!(
+                                        "UIA ValuePattern.SetValue failed: element [{idx}] is stale: {err}"
+                                    ))
+                                }
+                                Err(_) => UiaTypeOutcome::Unavailable,
+                            }
+                        }
+                    },
+                };
+                outcome
             })
             .await
-            .unwrap_or(None);
+            .unwrap_or(UiaTypeOutcome::Unavailable);
+            let set_result = match set_result {
+                UiaTypeOutcome::Wrote(before, expected) => Some((before, expected)),
+                UiaTypeOutcome::Stale(detail) => return element_stale_error(detail),
+                UiaTypeOutcome::Unavailable => None,
+            };
             if let Some((before, expected)) = set_result {
                 // Read the value back by element handle — focus-independent
                 // (works regardless of which window is foreground), proving the
@@ -5432,14 +5732,15 @@ impl Tool for PressKeyTool {
             };
             let key = input.key;
             let mods = input.modifiers.unwrap_or_default();
-            let hwnd = match crate::input::mouse::foreground_window() {
-                Ok(hwnd) => hwnd,
-                Err(error) => return ToolResult::error(error.to_string()),
-            };
+            if let Ok(hwnd) = crate::input::mouse::foreground_window() {
+                if let Some(msg) = crate::input::send_input_blocked_by_uipi(hwnd) {
+                    return ToolResult::error(msg);
+                }
+            }
             let key_display = key.clone();
             return match tokio::task::spawn_blocking(move || {
                 let modifiers: Vec<&str> = mods.iter().map(String::as_str).collect();
-                crate::input::send_key_synthesized(hwnd, &key, &modifiers)
+                crate::input::send_desktop_key_synthesized(&key, &modifiers)
             })
             .await
             {
@@ -5449,7 +5750,8 @@ impl Tool for PressKeyTool {
                 .with_structured(json!({
                     "scope": "desktop", "path": "SendInput", "key": key_display,
                     "effect": "unverifiable"
-                })),
+                }))
+                .with_action_record(desktop_hid_action_record()),
                 Ok(Err(error)) => ToolResult::error(error.to_string()),
                 Err(error) => ToolResult::error(format!("desktop key task failed: {error}")),
             };
@@ -5672,7 +5974,11 @@ impl Tool for PressKeyTool {
             return match send_result {
                 Ok(Ok(())) => ToolResult::text(format!(
                     "✅ Sent {key_display} via SendInput on pid {raw_pid} (delivery_mode:foreground)."
-                )),
+                ))
+                .with_action_record(desktop_hid_action_record()),
+                Ok(Err(e)) if is_uia_element_not_available_message(&e.to_string()) => {
+                    element_stale_error(e.to_string())
+                }
                 Ok(Err(e)) => ToolResult::error(e.to_string()),
                 Err(e)     => ToolResult::error(format!("Task error: {e}")),
             };
@@ -5809,14 +6115,15 @@ impl Tool for HotkeyTool {
                 return ToolResult::error("keys must include at least one non-modifier key.");
             };
             let full_keys = input.keys;
-            let hwnd = match crate::input::mouse::foreground_window() {
-                Ok(hwnd) => hwnd,
-                Err(error) => return ToolResult::error(error.to_string()),
-            };
+            if let Ok(hwnd) = crate::input::mouse::foreground_window() {
+                if let Some(msg) = crate::input::send_input_blocked_by_uipi(hwnd) {
+                    return ToolResult::error(msg);
+                }
+            }
             let key_display = full_keys.join("+");
             return match tokio::task::spawn_blocking(move || {
                 let modifiers: Vec<&str> = mods.iter().map(String::as_str).collect();
-                crate::input::send_key_synthesized(hwnd, &key, &modifiers)
+                crate::input::send_desktop_key_synthesized(&key, &modifiers)
             })
             .await
             {
@@ -5826,7 +6133,8 @@ impl Tool for HotkeyTool {
                 .with_structured(json!({
                     "scope": "desktop", "path": "SendInput", "keys": full_keys,
                     "effect": "unverifiable"
-                })),
+                }))
+                .with_action_record(desktop_hid_action_record()),
                 Ok(Err(error)) => ToolResult::error(error.to_string()),
                 Err(error) => ToolResult::error(format!("desktop hotkey task failed: {error}")),
             };
@@ -6111,10 +6419,20 @@ impl Tool for HotkeyTool {
             "PostMessage"
         };
         match result {
-            Ok(Ok(())) => ToolResult::text(format!(
-                "✅ Pressed {key_display} on pid {raw_pid} via {path} \
-                 (Win32 target)."
-            )),
+            Ok(Ok(())) => {
+                let res = ToolResult::text(format!(
+                    "✅ Pressed {key_display} on pid {raw_pid} via {path} \
+                     (Win32 target)."
+                ));
+                if use_send_input {
+                    res.with_action_record(desktop_hid_action_record())
+                } else {
+                    res
+                }
+            }
+            Ok(Err(e)) if is_uia_element_not_available_message(&e.to_string()) => {
+                element_stale_error(e.to_string())
+            }
             Ok(Err(e)) => ToolResult::error(e.to_string()),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
@@ -6295,12 +6613,20 @@ impl Tool for PerformSecondaryActionTool {
                 SnapshotKind::Uia => {
                     let element =
                         unsafe { IUIAutomationElement::from_raw(retained.as_ptr() as *mut _) };
-                    if unsafe { element.CurrentIsEnabled() }
-                        .map(|value| !value.as_bool())
-                        .unwrap_or(true)
-                    {
-                        std::mem::forget(element);
-                        anyhow::bail!("UIA element is disabled or no longer available");
+                    match unsafe { element.CurrentIsEnabled() } {
+                        Err(err) if is_uia_element_not_available_error(&err) => {
+                            std::mem::forget(element);
+                            anyhow::bail!("UIA element is stale (0x80040201): {err}");
+                        }
+                        Err(err) => {
+                            std::mem::forget(element);
+                            anyhow::bail!("UIA element is disabled or no longer available: {err}");
+                        }
+                        Ok(value) if !value.as_bool() => {
+                            std::mem::forget(element);
+                            anyhow::bail!("UIA element is disabled or no longer available");
+                        }
+                        Ok(_) => {}
                     }
                     let result =
                         crate::uia::fg_bypass::run_with_uwp_bypass(hwnd as isize, || unsafe {
@@ -6438,8 +6764,14 @@ impl Tool for PerformSecondaryActionTool {
                         .expect("secondary action window-change record is valid"),
                     )
             },
-            DispatchOutcome::Returned(Err(error)) => ToolResult::error(error)
-                .with_structured(json!({ "code": "secondary_action_unavailable" })),
+            DispatchOutcome::Returned(Err(error)) => {
+                if is_uia_element_not_available_message(&error) {
+                    element_stale_error(error)
+                } else {
+                    ToolResult::error(error)
+                        .with_structured(json!({ "code": "secondary_action_unavailable" }))
+                }
+            }
         }
     }
 }
@@ -6565,7 +6897,7 @@ impl Tool for SetValueTool {
         // the target makes that a no-op while the value is still set, so a
         // background SetValue can't steal the user's foreground. Held across the
         // whole write. (No-op for delivery_mode:"foreground".)
-        let _noact = if crate::input::delivery::DeliveryMode::from_args(&args)
+        let mut noact = if crate::input::delivery::DeliveryMode::from_args(&args)
             != crate::input::delivery::DeliveryMode::Foreground
         {
             Some(crate::input::NoActivateGuard::arm(
@@ -6591,18 +6923,35 @@ impl Tool for SetValueTool {
             );
         }
 
-        let result = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+        enum SetValueOutcome {
+            Applied {
+                pattern_name: &'static str,
+                transport: cua_driver_core::action_record::ActionTransport,
+                verified: bool,
+                evidence_kind: cua_driver_core::action_record::EvidenceKind,
+            },
+            KeyboardFallback,
+            Stale(String),
+        }
+
+        let cache_for_uia = element_cache.clone();
+        let value_for_uia = value.clone();
+        let result = tokio::task::spawn_blocking(move || -> anyhow::Result<SetValueOutcome> {
+            use cua_driver_core::action_record::{ActionTransport, EvidenceKind};
             // Retain the element from its bound snapshot so a concurrent
             // get_window_state snapshot-replace on the same (pid, hwnd) can't
             // Release it to zero while this Value/RangeValue SetValue is in
             // flight. The guard is held for the whole closure.
-            let element_guard = element_cache
-                .get_element_retained(pid, hwnd, idx)
+            let element_guard = cache_for_uia
+                .get_element_retained_or_refetch(pid, hwnd, idx)
                 .ok_or_else(|| anyhow::anyhow!("Element {idx} not in cache."))?;
             let ptr = element_guard.as_ptr();
             use windows::core::{Interface, BSTR};
             use windows::Win32::UI::Accessibility::{
-                IUIAutomationElement, IUIAutomationValuePattern, UIA_ValuePatternId,
+                IUIAutomationElement, IUIAutomationRangeValuePattern,
+                IUIAutomationSelectionItemPattern, IUIAutomationValuePattern,
+                UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_RangeValuePatternId,
+                UIA_SelectionItemPatternId, UIA_ValuePatternId,
             };
             let elem = std::mem::ManuallyDrop::new(unsafe {
                 IUIAutomationElement::from_raw(ptr as *mut _)
@@ -6611,14 +6960,18 @@ impl Tool for SetValueTool {
                 .ok()
                 .and_then(|native| crate::win32::combo::combo_for_window(native.0 as isize));
             if let Some(combo) = combo {
-                let result = crate::win32::combo::set_value(combo, &value).and_then(|write| {
-                    if crate::win32::combo::write_verified(&write, &value) {
-                        Ok("Win32Combo".to_owned())
+                return crate::win32::combo::set_value(combo, &value_for_uia).and_then(|write| {
+                    if crate::win32::combo::write_verified(&write, &value_for_uia) {
+                        Ok(SetValueOutcome::Applied {
+                            pattern_name: "Win32Combo",
+                            transport: ActionTransport::WindowsUiaValue,
+                            verified: true,
+                            evidence_kind: EvidenceKind::ValueReadback,
+                        })
                     } else {
                         anyhow::bail!("write_not_applied: combo selection readback did not match")
                     }
                 });
-                return result;
             }
             // Try ValuePattern first (text inputs, editable combos, etc).
             // The SetValue is shielded by the EnableWindow bypass: a
@@ -6626,50 +6979,301 @@ impl Tool for SetValueTool {
             // SetForegroundWindow, which WS_EX_NOACTIVATE alone does not stop;
             // disabling the host for the duration does, while the a11y-channel
             // write still lands. (No-op shield for non-XAML/non-Chromium hosts.)
-            if let Ok(pattern) = unsafe { elem.GetCurrentPattern(UIA_ValuePatternId) } {
-                if let Ok(vp) = pattern.cast::<IUIAutomationValuePattern>() {
-                    let set =
-                        crate::uia::fg_bypass::run_with_uwp_bypass(hwnd as isize, || unsafe {
-                            vp.SetValue(&BSTR::from(value.as_str()))
-                        });
-                    set.map_err(|error| {
-                        anyhow::anyhow!("ValuePattern.SetValue failed: {error}")
-                    })?;
-                    return Ok("ValuePattern".to_string());
+            match unsafe { elem.GetCurrentPattern(UIA_ValuePatternId) } {
+                Err(err) if is_uia_element_not_available_error(&err) => {
+                    return Ok(SetValueOutcome::Stale(format!(
+                        "set_value: UIA element [{idx}] is stale: {err}"
+                    )));
                 }
+                Ok(pattern) => {
+                    if let Ok(vp) = pattern.cast::<IUIAutomationValuePattern>() {
+                        let set =
+                            crate::uia::fg_bypass::run_with_uwp_bypass(hwnd as isize, || unsafe {
+                                vp.SetValue(&BSTR::from(value_for_uia.as_str()))
+                            });
+                        if let Err(err) = set {
+                            if is_uia_element_not_available_error(&err) {
+                                return Ok(SetValueOutcome::Stale(format!(
+                                    "ValuePattern.SetValue failed: element [{idx}] is stale: {err}"
+                                )));
+                            }
+                            anyhow::bail!("ValuePattern.SetValue failed: {err}");
+                        }
+                        // Bounded 5 × 40ms readback verification poll so deferred
+                        // providers have time to publish the updated value.
+                        let mut verified = false;
+                        for attempt in 0..5 {
+                            if let Ok(current) = unsafe { vp.CurrentValue() } {
+                                if current.to_string() == value_for_uia {
+                                    verified = true;
+                                    break;
+                                }
+                            }
+                            if attempt + 1 < 5 {
+                                std::thread::sleep(std::time::Duration::from_millis(40));
+                            }
+                        }
+                        return Ok(SetValueOutcome::Applied {
+                            pattern_name: "ValuePattern",
+                            transport: ActionTransport::WindowsUiaValue,
+                            verified,
+                            evidence_kind: EvidenceKind::ValueReadback,
+                        });
+                    }
+                }
+                Err(_) => {}
             }
             // Fall through to RangeValuePattern for Sliders / ProgressBars /
             // numeric ranges. RangeValue.SetValue takes a double, so coerce
             // the string. Documented gap-closer (PR #1699 harness exposed).
-            use windows::Win32::UI::Accessibility::{
-                IUIAutomationRangeValuePattern, UIA_RangeValuePatternId,
-            };
-            if let Ok(pattern) = unsafe { elem.GetCurrentPattern(UIA_RangeValuePatternId) } {
-                if let Ok(rv) = pattern.cast::<IUIAutomationRangeValuePattern>() {
-                    let parsed: f64 = value.parse().map_err(|_| {
-                        anyhow::anyhow!(
-                            "set_value: target element exposes RangeValuePattern (Slider / \
-                         ProgressBar / numeric range). `value` must be a parseable f64; \
-                         got {value:?}."
-                        )
-                    })?;
-                    crate::uia::fg_bypass::run_with_uwp_bypass(hwnd as isize, || unsafe {
-                        rv.SetValue(parsed)
-                    })?;
-                    return Ok("RangeValuePattern".to_string());
+            match unsafe { elem.GetCurrentPattern(UIA_RangeValuePatternId) } {
+                Err(err) if is_uia_element_not_available_error(&err) => {
+                    return Ok(SetValueOutcome::Stale(format!(
+                        "set_value: UIA element [{idx}] is stale: {err}"
+                    )));
                 }
+                Ok(pattern) => {
+                    if let Ok(rv) = pattern.cast::<IUIAutomationRangeValuePattern>() {
+                        let parsed: f64 = value_for_uia.parse().map_err(|_| {
+                            anyhow::anyhow!(
+                                "set_value: target element exposes RangeValuePattern (Slider / \
+                             ProgressBar / numeric range). `value` must be a parseable f64; \
+                             got {value_for_uia:?}."
+                            )
+                        })?;
+                        let set =
+                            crate::uia::fg_bypass::run_with_uwp_bypass(hwnd as isize, || unsafe {
+                                rv.SetValue(parsed)
+                            });
+                        if let Err(err) = set {
+                            if is_uia_element_not_available_error(&err) {
+                                return Ok(SetValueOutcome::Stale(format!(
+                                    "RangeValuePattern.SetValue failed: element [{idx}] is stale: {err}"
+                                )));
+                            }
+                            anyhow::bail!("RangeValuePattern.SetValue failed: {err}");
+                        }
+                        return Ok(SetValueOutcome::Applied {
+                            pattern_name: "RangeValuePattern",
+                            transport: ActionTransport::WindowsUiaRangeValue,
+                            verified: false,
+                            evidence_kind: EvidenceKind::ValueReadback,
+                        });
+                    }
+                }
+                Err(_) => {}
+            }
+            // Fall through to SelectionItemPattern for selectable list/combo/radio items.
+            match unsafe { elem.GetCurrentPattern(UIA_SelectionItemPatternId) } {
+                Err(err) if is_uia_element_not_available_error(&err) => {
+                    return Ok(SetValueOutcome::Stale(format!(
+                        "set_value: UIA element [{idx}] is stale: {err}"
+                    )));
+                }
+                Ok(pattern) => {
+                    if let Ok(si) = pattern.cast::<IUIAutomationSelectionItemPattern>() {
+                        let sel =
+                            crate::uia::fg_bypass::run_with_uwp_bypass(hwnd as isize, || unsafe {
+                                si.Select()
+                            });
+                        if let Err(err) = sel {
+                            if is_uia_element_not_available_error(&err) {
+                                return Ok(SetValueOutcome::Stale(format!(
+                                    "SelectionItemPattern.Select failed: element [{idx}] is stale: {err}"
+                                )));
+                            }
+                            anyhow::bail!("SelectionItemPattern.Select failed: {err}");
+                        }
+                        let mut verified = false;
+                        for attempt in 0..5 {
+                            if unsafe { si.CurrentIsSelected() }
+                                .map(|b| b.as_bool())
+                                .unwrap_or(false)
+                            {
+                                verified = true;
+                                break;
+                            }
+                            if attempt + 1 < 5 {
+                                std::thread::sleep(std::time::Duration::from_millis(40));
+                            }
+                        }
+                        return Ok(SetValueOutcome::Applied {
+                            pattern_name: "SelectionItemPattern",
+                            transport: ActionTransport::WindowsUiaSelection,
+                            verified,
+                            evidence_kind: EvidenceKind::AccessibilityReadback,
+                        });
+                    }
+                }
+                Err(_) => {}
+            }
+            // Custom Edit / Document controls (e.g., Electron contenteditable or
+            // rich-text editors) often omit ValuePattern; fall back to foreground
+            // focus + Ctrl+A + SendInput text (or Backspace when clearing).
+            match unsafe { elem.CurrentControlType() } {
+                Err(err) if is_uia_element_not_available_error(&err) => {
+                    return Ok(SetValueOutcome::Stale(format!(
+                        "set_value: UIA element [{idx}] is stale: {err}"
+                    )));
+                }
+                Ok(ct) if ct == UIA_EditControlTypeId || ct == UIA_DocumentControlTypeId => {
+                    return Ok(SetValueOutcome::KeyboardFallback);
+                }
+                _ => {}
             }
             anyhow::bail!(
-                "set_value: element [{idx}] does not implement ValuePattern or \
-                 RangeValuePattern. For controls with TogglePattern (CheckBox) or \
-                 SelectionItemPattern (RadioButton / ComboBoxItem), use the `click` \
-                 tool instead."
+                "set_value: element [{idx}] does not implement ValuePattern, \
+                 RangeValuePattern, or SelectionItemPattern. For controls with \
+                 TogglePattern (CheckBox), use the `click` tool instead."
             );
         })
         .await;
         match result {
-            Ok(Ok(pattern_name)) => {
+            Ok(Ok(SetValueOutcome::KeyboardFallback)) => {
+                // Release WS_EX_NOACTIVATE before foreground activation.
+                drop(noact.take());
+                let click_point = if let Some((cx, cy)) =
+                    element_cache.get_element_center(pid, hwnd, idx)
+                {
+                    match resolve_onscreen_point_with_scroll(
+                        &element_cache,
+                        pid,
+                        hwnd,
+                        idx,
+                        cx,
+                        cy,
+                        "setting value",
+                    ) {
+                        Ok(point) => Some(point),
+                        Err(refusal) => return refusal,
+                    }
+                } else {
+                    None
+                };
+                let fallback_result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                    if let Some(msg) = crate::input::send_input_blocked_by_uipi(hwnd) {
+                        anyhow::bail!(msg);
+                    }
+                    let target = windows::Win32::Foundation::HWND(hwnd as *mut _);
+                    crate::input::keyboard::with_confirmed_foreground(
+                        target,
+                        "set_value keyboard fallback",
+                        || {
+                            let set_focus = element_cache.focus_element(pid, hwnd, idx);
+                            if set_focus.is_ok()
+                                && wait_for_cached_element_keyboard_focus(
+                                    &element_cache,
+                                    pid,
+                                    hwnd,
+                                    idx,
+                                    std::time::Duration::from_millis(150),
+                                )
+                            {
+                                return Ok(());
+                            }
+                            if let Some((cx, cy)) = click_point {
+                                crate::input::send_click_synthesized_already_foreground(
+                                    hwnd, cx, cy, 1, "left", &[],
+                                )?;
+                                std::thread::sleep(std::time::Duration::from_millis(40));
+                                return Ok(());
+                            }
+                            set_focus
+                        },
+                        |attachment, foreground_target| {
+                            crate::input::keyboard::send_chord_already_foreground("a", &["ctrl"])?;
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                            if value.is_empty() {
+                                crate::input::keyboard::send_chord_already_foreground(
+                                    "backspace",
+                                    &[],
+                                )?;
+                            } else {
+                                crate::input::keyboard::send_text_batches_already_foreground(
+                                    &value,
+                                    attachment,
+                                    foreground_target,
+                                )?;
+                            }
+                            Ok(())
+                        },
+                    )
+                })
+                .await;
+                match fallback_result {
+                    Ok(Ok(())) => {
+                        use cua_driver_core::action_record::{
+                            ActionEffect, ActionEvidence, ActionExecutionRecord, ActionTransport,
+                            ActualDelivery, EvidenceKind, RequestedDelivery,
+                        };
+                        let record = ActionExecutionRecord::builder(
+                            ActionEffect::Unverifiable,
+                            ActionTransport::WindowsSendInput,
+                            RequestedDelivery::Foreground,
+                        )
+                        .actual_delivery(ActualDelivery::Foreground)
+                        .evidence(ActionEvidence {
+                            kind: EvidenceKind::NativeApiResult,
+                            detail: "foreground focus + Ctrl+A + SendInput text replacement was attempted on Edit/Document control without ValuePattern".into(),
+                        })
+                        .build()
+                        .expect("set_value keyboard fallback action record is valid");
+                        ToolResult::text(format!(
+                            "✅ Set value on [{idx}] via foreground SendInput fallback (Ctrl+A + replacement)."
+                        ))
+                        .with_structured(json!({
+                            "path": "keyboard_fallback",
+                            "pattern": "SendInput",
+                            "verified": false,
+                            "effect": "unverifiable",
+                        }))
+                        .with_action_record(record)
+                    }
+                    Ok(Err(e)) if is_uia_element_not_available_message(&e.to_string()) => {
+                        element_stale_error(e.to_string())
+                    }
+                    Ok(Err(e)) => ToolResult::error(e.to_string()),
+                    Err(e) => ToolResult::error(format!("Task error: {e}")),
+                }
+            }
+            Ok(Ok(SetValueOutcome::Applied {
+                pattern_name,
+                transport,
+                verified,
+                evidence_kind,
+            })) => {
+                use cua_driver_core::action_record::{
+                    ActionEffect, ActionEvidence, ActionExecutionRecord, ActualDelivery,
+                    RequestedDelivery,
+                };
+                let mut builder = ActionExecutionRecord::builder(
+                    if verified {
+                        ActionEffect::Confirmed
+                    } else {
+                        ActionEffect::Unverifiable
+                    },
+                    transport,
+                    RequestedDelivery::Background,
+                )
+                .actual_delivery(ActualDelivery::Background);
+                if verified {
+                    builder = builder.evidence(ActionEvidence {
+                        kind: evidence_kind,
+                        detail: format!("UIA {pattern_name} readback matched requested value"),
+                    });
+                }
                 ToolResult::text(format!("✅ Set AXValue on [{idx}] (UIA {pattern_name})."))
+                    .with_structured(json!({
+                        "path": "ax",
+                        "pattern": pattern_name,
+                        "verified": verified,
+                        "effect": if verified { "confirmed" } else { "unverifiable" },
+                    }))
+                    .with_action_record(builder.build().expect("set_value action record is valid"))
+            }
+            Ok(Ok(SetValueOutcome::Stale(detail))) => element_stale_error(detail),
+            Ok(Err(e)) if is_uia_element_not_available_message(&e.to_string()) => {
+                element_stale_error(e.to_string())
             }
             Ok(Err(e)) => ToolResult::error(e.to_string()),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
@@ -6774,7 +7378,8 @@ impl Tool for ScrollTool {
             return match result {
                 Ok(Ok(())) => ToolResult::text(format!(
                     "✅ Scrolled {dir_disp} via SendInput wheel ({amount} tick(s)) at screen ({sx},{sy}) (desktop scope)."
-                )),
+                ))
+                .with_action_record(desktop_hid_action_record()),
                 Ok(Err(e)) => ToolResult::error(e.to_string()),
                 Err(e)     => ToolResult::error(format!("Task error: {e}")),
             };
@@ -6849,16 +7454,11 @@ impl Tool for ScrollTool {
             }
         };
 
-        // WebView2/Tauri hosts can expose the indexed scroll container through
-        // UIA while their top-level HWND ignores WM_VSCROLL. Prefer the
-        // accessibility channel for an indexed target; the message path below
-        // remains the fallback for native Win32 scrollbars.
-        if delivery == DeliveryMode::Background && crate::input::is_chromium_target_window(hwnd) {
-            return crate::input::delivery::background_unavailable_error(
-                hwnd,
-                EventKind::MouseScroll,
-            );
-        }
+        // WebView2/Tauri and native UIA hosts can expose an indexed scroll
+        // container through UIA ScrollPattern even when their top-level HWND
+        // ignores WM_VSCROLL. Try UIA ScrollPattern first whenever
+        // `element_index` is supplied (in both background and foreground modes)
+        // before falling back to foreground wheel or background message paths.
         if let Some(idx) = elem_idx {
             let prev_fg_addr = if delivery == DeliveryMode::Background {
                 Some(unsafe {
@@ -6875,8 +7475,9 @@ impl Tool for ScrollTool {
                 None
             };
             let direction_for_uia = direction.clone();
+            let cache_for_uia = element_cache.clone();
             let uia_result = tokio::task::spawn_blocking(move || {
-                let retained = element_cache
+                let retained = cache_for_uia
                     .get_element_retained(pid, hwnd, idx as usize)
                     .ok_or_else(|| anyhow::anyhow!("element [{idx}] is not in the UIA cache"))?;
                 if !retained.is_uia() {
@@ -6891,6 +7492,11 @@ impl Tool for ScrollTool {
                 }
             })
             .await;
+            if let Ok(Err(ref error)) = uia_result {
+                if is_uia_element_not_available_message(&error.to_string()) {
+                    return element_stale_error(error.to_string());
+                }
+            }
             if matches!(uia_result, Ok(Ok(()))) {
                 if delivery == DeliveryMode::Background {
                     // Keep WS_EX_NOACTIVATE armed through any WebView handler
@@ -6927,6 +7533,12 @@ impl Tool for ScrollTool {
                     "delivery_mode": "background"
                 }));
             }
+        }
+        if delivery == DeliveryMode::Background && crate::input::is_chromium_target_window(hwnd) {
+            return crate::input::delivery::background_unavailable_error(
+                hwnd,
+                EventKind::MouseScroll,
+            );
         }
 
         if delivery == DeliveryMode::Background
@@ -6981,10 +7593,16 @@ impl Tool for ScrollTool {
             if px.is_some() != py.is_some() {
                 return ToolResult::error("scroll requires x and y together.");
             }
-            let center = if let (Some(x), Some(y)) = (px, py) {
+            let explicit_or_elem_center = if let (Some(x), Some(y)) = (px, py) {
                 Some(bitmap_to_screen(hwnd, x as i32, y as i32))
+            } else if let Some(idx) = elem_idx {
+                element_cache.get_element_center(pid, hwnd, idx as usize)
             } else {
-                tokio::task::spawn_blocking(move || {
+                None
+            };
+            let center = match explicit_or_elem_center {
+                Some(c) => Some(c),
+                None => tokio::task::spawn_blocking(move || {
                     crate::win32::list_windows(Some(pid))
                         .into_iter()
                         .find(|w| w.hwnd == hwnd)
@@ -6992,7 +7610,7 @@ impl Tool for ScrollTool {
                 })
                 .await
                 .ok()
-                .flatten()
+                .flatten(),
             };
             let (cx, cy) = match center {
                 Some(c) => c,
@@ -7019,7 +7637,8 @@ impl Tool for ScrollTool {
                 Ok(Ok(())) => ToolResult::text(format!(
                     "✅ Scrolled {dir_disp} via SendInput wheel ({tick_disp} tick(s)) at \
                      screen ({cx},{cy}) (delivery_mode:foreground)."
-                )),
+                ))
+                .with_action_record(desktop_hid_action_record()),
                 Ok(Err(e)) => ToolResult::error(e.to_string()),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
@@ -7174,31 +7793,26 @@ fn winui3_uia_multi_invoke(
     // SetFocus()→SetForegroundWindow(self) is refused for the whole burst.
     let _noact =
         crate::input::NoActivateGuard::arm(windows::Win32::Foundation::HWND(hwnd as *mut _));
-    let elem: IUIAutomationElement = unsafe { IUIAutomationElement::from_raw(ptr as *mut _) };
-    let outcome: Option<anyhow::Result<()>> = (|| {
-        let pattern = unsafe { elem.GetCurrentPattern(UIA_InvokePatternId) }.ok()?;
-        let inv = pattern.cast::<IUIAutomationInvokePattern>().ok()?;
-        let n = count.max(2);
-        let mut res = Ok(());
-        for i in 0..n {
-            let r = crate::uia::fg_bypass::run_with_uwp_bypass(hwnd as isize, || unsafe {
-                inv.Invoke()
-            });
-            if let Err(e) = r {
-                res = Err(anyhow::anyhow!("UIA Invoke #{i}: {e}"));
-                break;
-            }
-            if i + 1 < n {
-                std::thread::sleep(std::time::Duration::from_millis(40));
-            }
+    let elem = std::mem::ManuallyDrop::new(unsafe {
+        IUIAutomationElement::from_raw(ptr as *mut _)
+    });
+    let pattern = unsafe { elem.GetCurrentPattern(UIA_InvokePatternId) }.ok()?;
+    let inv = pattern.cast::<IUIAutomationInvokePattern>().ok()?;
+    let n = count.max(2);
+    let mut res = Ok(());
+    for i in 0..n {
+        let r = crate::uia::fg_bypass::run_with_uwp_bypass(hwnd as isize, || unsafe {
+            inv.Invoke()
+        });
+        if let Err(e) = r {
+            res = Err(anyhow::anyhow!("UIA Invoke #{i}: {e}"));
+            break;
         }
-        Some(res)
-    })();
-    // The cache owns this element's ref (AddRef'd under the cache lock by
-    // get_element_retained); `from_raw` took ownership without AddRef, so forget
-    // it to avoid double-releasing the cache's ref.
-    std::mem::forget(elem);
-    outcome
+        if i + 1 < n {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+    }
+    Some(res)
 }
 
 /// WinUI3 background gesture resolution, shared by click / double_click /
@@ -7448,11 +8062,7 @@ impl Tool for DoubleClickTool {
                     Ok(Ok(())) => ToolResult::text(format!(
                         "✅ Injected double-click to [{idx}] at screen ({cx},{cy}) (background, no foreground swap)."
                     )),
-                    Ok(Err(e)) => crate::input::delivery::background_unavailable_error_with_cause(
-                        hwnd,
-                        EventKind::MouseClick,
-                        e.to_string(),
-                    ),
+                    Ok(Err(e)) => background_click_injection_error(hwnd, e.to_string()),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }
@@ -7465,7 +8075,8 @@ impl Tool for DoubleClickTool {
                 return match send_result {
                     Ok(Ok(())) => ToolResult::text(format!(
                         "✅ Sent double-click via SendInput on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
-                    )),
+                    ))
+                    .with_action_record(desktop_hid_action_record()),
                     Ok(Err(e)) => ToolResult::error(e.to_string()),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
@@ -7546,11 +8157,7 @@ impl Tool for DoubleClickTool {
                     Ok(Ok(())) => ToolResult::text(format!(
                         "✅ Injected double-click to pid {pid} at screen ({sx_i},{sy_i}) (background, no foreground swap)."
                     )),
-                    Ok(Err(e)) => crate::input::delivery::background_unavailable_error_with_cause(
-                        hwnd,
-                        EventKind::MouseClick,
-                        e.to_string(),
-                    ),
+                    Ok(Err(e)) => background_click_injection_error(hwnd, e.to_string()),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }
@@ -7570,7 +8177,8 @@ impl Tool for DoubleClickTool {
                 return match send_result {
                     Ok(Ok(())) => ToolResult::text(format!(
                         "✅ Sent double-click via SendInput to pid {pid} at screen ({sx_i},{sy_i}) (delivery_mode:foreground)."
-                    )),
+                    ))
+                    .with_action_record(desktop_hid_action_record()),
                     Ok(Err(e)) => ToolResult::error(e.to_string()),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
@@ -7789,11 +8397,7 @@ impl Tool for RightClickTool {
                     Ok(Ok(())) => ToolResult::text(format!(
                         "✅ Injected right-click to [{idx}] at screen ({cx},{cy}) (background, no foreground swap)."
                     )),
-                    Ok(Err(e)) => crate::input::delivery::background_unavailable_error_with_cause(
-                        hwnd,
-                        EventKind::MouseClick,
-                        e.to_string(),
-                    ),
+                    Ok(Err(e)) => background_click_injection_error(hwnd, e.to_string()),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }
@@ -7805,7 +8409,8 @@ impl Tool for RightClickTool {
                 return match send_result {
                     Ok(Ok(())) => ToolResult::text(format!(
                         "✅ Sent right-click via SendInput on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
-                    )),
+                    ))
+                    .with_action_record(desktop_hid_action_record()),
                     Ok(Err(e)) => ToolResult::error(e.to_string()),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
@@ -7884,11 +8489,7 @@ impl Tool for RightClickTool {
                     Ok(Ok(())) => ToolResult::text(format!(
                         "✅ Injected right-click to pid {pid} at screen ({sx_i},{sy_i}) (background, no foreground swap)."
                     )),
-                    Ok(Err(e)) => crate::input::delivery::background_unavailable_error_with_cause(
-                        hwnd,
-                        EventKind::MouseClick,
-                        e.to_string(),
-                    ),
+                    Ok(Err(e)) => background_click_injection_error(hwnd, e.to_string()),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }
@@ -7907,7 +8508,8 @@ impl Tool for RightClickTool {
                 return match send_result {
                     Ok(Ok(())) => ToolResult::text(format!(
                         "✅ Sent right-click via SendInput to pid {pid} at screen ({sx_i},{sy_i}) (delivery_mode:foreground)."
-                    )),
+                    ))
+                    .with_action_record(desktop_hid_action_record()),
                     Ok(Err(e)) => ToolResult::error(e.to_string()),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
@@ -8032,7 +8634,8 @@ impl Tool for DragTool {
                     "scope": "desktop", "path": "SendInput",
                     "from": {"x": from_x, "y": from_y}, "to": {"x": to_x, "y": to_y},
                     "effect": "unverifiable"
-                })),
+                }))
+                .with_action_record(desktop_hid_action_record()),
                 Ok(Err(error)) => ToolResult::error(error.to_string()),
                 Err(error) => ToolResult::error(format!("desktop drag task failed: {error}")),
             };
@@ -8234,7 +8837,8 @@ impl Tool for DragTool {
                     "✅ Sent drag{button_suffix} via SendInput on pid {raw_pid} \
                      from screen ({sx_from},{sy_from}) → ({sx_to},{sy_to}) \
                      in {duration_ms}ms / {steps} steps (delivery_mode:foreground)."
-                )),
+                ))
+                .with_action_record(desktop_hid_action_record()),
                 Ok(Err(e)) => ToolResult::error(e.to_string()),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
@@ -10466,6 +11070,361 @@ impl Tool for DebugWindowInfoTool {
     }
 }
 
+// ── paste ─────────────────────────────────────────────────────────────────────
+
+mod win32_paste_clipboard {
+    use anyhow::{bail, Result};
+    use std::ffi::c_void;
+    use std::time::Duration;
+
+    const CF_UNICODETEXT: u32 = 13;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(hwnd_new_owner: *mut c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn EmptyClipboard() -> i32;
+        fn GetClipboardData(format: u32) -> *mut c_void;
+        fn SetClipboardData(format: u32, mem: *mut c_void) -> *mut c_void;
+        fn GetClipboardSequenceNumber() -> u32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+        fn GlobalLock(mem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(mem: *mut c_void) -> i32;
+        fn GlobalFree(mem: *mut c_void) -> *mut c_void;
+        fn GlobalSize(mem: *mut c_void) -> usize;
+    }
+
+    struct ClipboardLock;
+
+    impl ClipboardLock {
+        fn open() -> Result<Self> {
+            for attempt in 0..10 {
+                if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+                    return Ok(Self);
+                }
+                if attempt + 1 < 10 {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            bail!(
+                "OpenClipboard failed: {}",
+                std::io::Error::last_os_error()
+            )
+        }
+    }
+
+    impl Drop for ClipboardLock {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+
+    pub(super) fn sequence_number() -> u32 {
+        unsafe { GetClipboardSequenceNumber() }
+    }
+
+    pub(super) fn read_unicode_text() -> Result<Option<String>> {
+        let _lock = ClipboardLock::open()?;
+        let handle = unsafe { GetClipboardData(CF_UNICODETEXT) };
+        if handle.is_null() {
+            return Ok(None);
+        }
+        let byte_len = unsafe { GlobalSize(handle) };
+        let max_units = byte_len / std::mem::size_of::<u16>();
+        let ptr = unsafe { GlobalLock(handle) } as *const u16;
+        if ptr.is_null() {
+            return Ok(None);
+        }
+        let text = unsafe {
+            let slice = std::slice::from_raw_parts(ptr, max_units);
+            let len = slice.iter().position(|&unit| unit == 0).unwrap_or(max_units);
+            String::from_utf16_lossy(&slice[..len])
+        };
+        unsafe {
+            let _ = GlobalUnlock(handle);
+        }
+        Ok(Some(text))
+    }
+
+    pub(super) fn write_unicode_text(text: &str) -> Result<u32> {
+        let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0u16)).collect();
+        let byte_len = units.len() * std::mem::size_of::<u16>();
+        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_len) };
+        if hmem.is_null() {
+            bail!(
+                "GlobalAlloc failed for clipboard text: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        let dst = unsafe { GlobalLock(hmem) } as *mut u16;
+        if dst.is_null() {
+            unsafe {
+                let _ = GlobalFree(hmem);
+            }
+            bail!(
+                "GlobalLock failed for clipboard text: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(units.as_ptr(), dst, units.len());
+            let _ = GlobalUnlock(hmem);
+        }
+
+        let _lock = match ClipboardLock::open() {
+            Ok(lock) => lock,
+            Err(err) => {
+                unsafe {
+                    let _ = GlobalFree(hmem);
+                }
+                return Err(err);
+            }
+        };
+        if unsafe { EmptyClipboard() } == 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                let _ = GlobalFree(hmem);
+            }
+            bail!("EmptyClipboard failed: {err}");
+        }
+        if unsafe { SetClipboardData(CF_UNICODETEXT, hmem) }.is_null() {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                let _ = GlobalFree(hmem);
+            }
+            bail!("SetClipboardData(CF_UNICODETEXT) failed: {err}");
+        }
+        // Ownership of `hmem` now belongs to Windows; do not free it.
+        Ok(unsafe { GetClipboardSequenceNumber() })
+    }
+
+    pub(super) fn clear_clipboard() -> Result<()> {
+        let _lock = ClipboardLock::open()?;
+        if unsafe { EmptyClipboard() } == 0 {
+            bail!(
+                "EmptyClipboard failed while restoring clipboard: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(())
+    }
+}
+
+pub struct PasteTool {
+    _state: Arc<ToolState>,
+}
+
+static PASTE_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
+static PASTE_QUEUE: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+fn paste_action_record(dispatched: bool) -> cua_driver_core::action_record::ActionExecutionRecord {
+    use cua_driver_core::action_record::{
+        ActionEffect, ActionEvidence, ActionExecutionRecord, ActionTransport, ActualDelivery,
+        EvidenceKind, RequestedDelivery,
+    };
+    let mut record = ActionExecutionRecord::builder(
+        if dispatched {
+            ActionEffect::Unverifiable
+        } else {
+            ActionEffect::Refused
+        },
+        ActionTransport::WindowsSendInput,
+        RequestedDelivery::Foreground,
+    );
+    if dispatched {
+        record = record
+            .actual_delivery(ActualDelivery::Foreground)
+            .evidence(ActionEvidence {
+                kind: EvidenceKind::NativeApiResult,
+                detail: "one exact-window foreground Ctrl+V paste dispatch was attempted".into(),
+            });
+    }
+    record.build().expect("paste execution record is valid")
+}
+
+#[async_trait]
+impl Tool for PasteTool {
+    fn def(&self) -> &ToolDef {
+        PASTE_DEF.get_or_init(|| {
+            ToolDef::from_contract(
+                &cua_driver_contract::tool_contract("paste").expect("paste contract"),
+            )
+        })
+    }
+
+    async fn invoke(&self, args: Value) -> ToolResult {
+        if let Some(result) = crate::uia_worker::forward_required("paste", args.clone()).await {
+            return result;
+        }
+        use cua_driver_core::tool_args::ArgsExt;
+        let input = match parse_typed_projection::<cua_driver_contract::PasteInput>("paste", &args)
+        {
+            Ok(input) => input,
+            Err(error) => return error,
+        };
+        if input.pid == 0 || input.window_id == 0 {
+            return ToolResult::error(
+                "paste requires a positive native pid and window_id within platform bounds",
+            );
+        }
+        let pid = input.pid;
+        let hwnd = input.window_id;
+        let text = input.text;
+
+        // Optional element target (when supplied alongside pid/window_id): focus
+        // the cached UIA element inside the foreground transaction before Ctrl+V.
+        let has_element_arg = args.get("element_index").is_some()
+            || args.get("element_token").is_some()
+            || args.get("snapshot_id").is_some();
+        let (element_cache, focus_target) = if has_element_arg {
+            let resolved = match cua_driver_core::element_token::resolve_element_args(
+                pid as i32,
+                args.opt_u64("element_index").map(|v| v as usize),
+                args.opt_str("element_token").as_deref(),
+                args.opt_str("snapshot_id").as_deref(),
+                Some(hwnd as u32),
+                "paste",
+            ) {
+                Ok(r) => r,
+                Err(e) => return e,
+            };
+            let cache = crate::uia::cache::BoundElementCache::from_resolved(&resolved);
+            let target = match resolved {
+                cua_driver_core::element_token::ResolvedElement::Element {
+                    element_index, ..
+                } => {
+                    let point = cache.get_element_center(pid, hwnd, element_index);
+                    Some((element_index, point))
+                }
+                cua_driver_core::element_token::ResolvedElement::None => None,
+            };
+            (Some(cache), target)
+        } else {
+            (None, None)
+        };
+
+        let _queue_guard = PASTE_QUEUE
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+
+        struct PasteOutcome {
+            dispatched: bool,
+            clipboard_restored: bool,
+            external_clipboard_preserved: bool,
+            error: Option<String>,
+        }
+
+        let outcome = tokio::task::spawn_blocking(move || -> PasteOutcome {
+            let mut outcome = PasteOutcome {
+                dispatched: false,
+                clipboard_restored: false,
+                external_clipboard_preserved: false,
+                error: None,
+            };
+            if let Some(msg) = crate::input::send_input_blocked_by_uipi(hwnd) {
+                outcome.error = Some(msg);
+                return outcome;
+            }
+            let previous_text = match win32_paste_clipboard::read_unicode_text() {
+                Ok(prev) => prev,
+                Err(err) => {
+                    outcome.error = Some(format!("failed to read existing clipboard: {err}"));
+                    return outcome;
+                }
+            };
+            let expected_seq = match win32_paste_clipboard::write_unicode_text(&text) {
+                Ok(seq) => seq,
+                Err(err) => {
+                    outcome.error = Some(format!("failed to stage clipboard text: {err}"));
+                    return outcome;
+                }
+            };
+
+            let target = windows::Win32::Foundation::HWND(hwnd as *mut _);
+            let dispatch_result = crate::input::keyboard::with_confirmed_foreground(
+                target,
+                "paste",
+                || {
+                    if let (Some(cache), Some((idx, point))) =
+                        (element_cache.as_ref(), focus_target)
+                    {
+                        focus_cached_element_for_foreground(cache, pid, hwnd, idx, point)?;
+                    }
+                    Ok(())
+                },
+                |_, _| {
+                    outcome.dispatched = true;
+                    crate::input::keyboard::send_chord_already_foreground("v", &["ctrl"])?;
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    Ok(())
+                },
+            );
+
+            // Always restore the prior clipboard unless an external change replaced it.
+            let restore_result = if win32_paste_clipboard::sequence_number() == expected_seq {
+                let res = match previous_text.as_deref() {
+                    Some(prev) => win32_paste_clipboard::write_unicode_text(prev).map(|_| ()),
+                    None => win32_paste_clipboard::clear_clipboard(),
+                };
+                if res.is_ok() {
+                    outcome.clipboard_restored = true;
+                }
+                res
+            } else {
+                outcome.external_clipboard_preserved = true;
+                Ok(())
+            };
+
+            outcome.error = match (dispatch_result, restore_result) {
+                (Ok(()), Ok(())) => None,
+                (Err(err), Ok(())) => Some(err.to_string()),
+                (Ok(()), Err(err)) => Some(format!("clipboard restore failed: {err}")),
+                (Err(err), Err(cleanup)) => {
+                    Some(format!("{err}; clipboard restore also failed: {cleanup}"))
+                }
+            };
+            outcome
+        })
+        .await;
+
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => return ToolResult::error(format!("paste worker failed: {error}")),
+        };
+        if let Some(ref err) = outcome.error {
+            if !outcome.dispatched && is_uia_element_not_available_message(err) {
+                return element_stale_error(err.clone())
+                    .with_action_record(paste_action_record(false));
+            }
+        }
+        let structured = json!({
+            "path": "clipboard_paste_foreground",
+            "dispatched": outcome.dispatched,
+            "clipboard_restored": outcome.clipboard_restored,
+            "external_clipboard_preserved": outcome.external_clipboard_preserved,
+            "verified": false,
+            "effect": if outcome.dispatched { "unverifiable" } else { "refused" },
+        });
+        let record = paste_action_record(outcome.dispatched);
+        let result = match outcome.error {
+            Some(error) => ToolResult::error(format!("paste: {error}")).with_structured(structured),
+            None => ToolResult::text(
+                "Dispatched foreground Ctrl+V paste and restored clipboard; inspect the app to confirm the inserted content.",
+            )
+            .with_structured(structured),
+        };
+        result.with_action_record(record)
+    }
+}
+
 // ── registry builder ──────────────────────────────────────────────────────────
 
 pub fn build_registry(compat: bool) -> ToolRegistry {
@@ -10476,6 +11435,7 @@ pub fn build_registry_with_provider(
     compat: bool,
     provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
 ) -> ToolRegistry {
+    crate::ensure_dpi_awareness();
     let state = ToolState::new();
     let cursor_outcome_reader = {
         let cursor_registry = state.cursor_registry.clone();
@@ -10626,6 +11586,12 @@ pub fn build_registry_with_provider(
     ));
     r.register(pid_window_guarded(
         SetValueTool {
+            _state: state.clone(),
+        },
+        &pid_window_candidates,
+    ));
+    r.register(pid_window_guarded(
+        PasteTool {
             _state: state.clone(),
         },
         &pid_window_candidates,

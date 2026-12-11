@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { createHash } from "node:crypto"
-import { createWriteStream, existsSync } from "node:fs"
+import { createWriteStream, existsSync, realpathSync } from "node:fs"
 import {
   copyFile,
   mkdir,
@@ -319,8 +319,23 @@ export async function ensureNativePayload({
   }
 }
 
-const invokedPath = process.argv[1] ? resolve(process.argv[1]) : undefined
-if (invokedPath === fileURLToPath(import.meta.url)) {
+const isMainScript = (() => {
+  if (!process.argv[1]) return false
+  try {
+    const invoked = realpathSync.native(resolve(process.argv[1]))
+    const selfPath = realpathSync.native(fileURLToPath(import.meta.url))
+    return process.platform === "win32"
+      ? invoked.toLowerCase() === selfPath.toLowerCase()
+      : invoked === selfPath
+  } catch {
+    const invoked = resolve(process.argv[1])
+    const selfPath = fileURLToPath(import.meta.url)
+    return process.platform === "win32"
+      ? invoked.toLowerCase() === selfPath.toLowerCase()
+      : invoked === selfPath
+  }
+})()
+if (isMainScript) {
   if (existsSync(fileURLToPath(SOURCE_NATIVE_ASSETS))) {
     process.stdout.write(
       "@qwen-code/cua-sdk source checkout detected; use npm run stage:uniffi for local native assets\n",

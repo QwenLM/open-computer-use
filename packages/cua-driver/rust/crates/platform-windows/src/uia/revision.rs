@@ -5,11 +5,6 @@ use cua_driver_core::observation_revision::{
     CapturedNode, FullResyncReason, ObservationLineage, ObservationRevisionRequest,
     ObservationRevisionResult, ObservationSessionIdentity,
 };
-use windows::core::Interface;
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
-};
-use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, IUIAutomationElement};
 
 use super::{format_app_revision_body, format_revision_body, UiaBackend, UiaNode, UiaTreeResult};
 
@@ -28,41 +23,12 @@ struct RevisionKey {
     projection_version: String,
 }
 
-struct RetainedUiaElement(usize);
-
-impl RetainedUiaElement {
-    unsafe fn retain(ptr: usize) -> Result<Self, String> {
-        if ptr == 0 {
-            return Err("UIA element pointer is null".into());
-        }
-        let borrowed = std::mem::ManuallyDrop::new(IUIAutomationElement::from_raw(ptr as *mut _));
-        let retained = (*borrowed).clone();
-        let retained_ptr = retained.as_raw() as usize;
-        std::mem::forget(retained);
-        Ok(Self(retained_ptr))
-    }
-
-    fn as_ptr(&self) -> usize {
-        self.0
-    }
-}
-
-impl Drop for RetainedUiaElement {
-    fn drop(&mut self) {
-        if self.0 != 0 {
-            unsafe { drop(IUIAutomationElement::from_raw(self.0 as *mut _)) };
-        }
-    }
-}
-
-struct NativeIdentity {
-    stable_id: u64,
-    element: RetainedUiaElement,
-}
-
 struct WindowsLineage {
     revision: ObservationLineage<u64>,
-    identities: HashMap<Vec<i32>, NativeIdentity>,
+    /// Maps each unique cached UIA `RuntimeId` (`Vec<i32>`) from the previous
+    /// observation to its stable internal identity. Reconciled locally via
+    /// direct slice equality instead of per-node `CompareElements` COM RPCs.
+    identities: HashMap<Vec<i32>, u64>,
     next_native_identity: u64,
 }
 
@@ -188,6 +154,9 @@ impl WindowsObservationRevisions {
             return transient_full(&tree.nodes, FullResyncReason::CaptureIncomplete, request);
         }
 
+        // Only nodes backed by a live UIA element pointer participate in
+        // RuntimeId identity continuity; detached display-only nodes receive
+        // fresh local identities.
         let runtime_ids = tree
             .nodes
             .iter()
@@ -195,33 +164,26 @@ impl WindowsObservationRevisions {
                 if node.element_ptr == 0 {
                     None
                 } else {
-                    node.runtime_id.clone()
+                    node.runtime_id
+                        .as_ref()
+                        .filter(|rid| !rid.is_empty())
+                        .cloned()
                 }
             })
             .collect::<Vec<_>>();
         let runtime_id_counts = runtime_id_counts(&runtime_ids);
 
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
-        let automation: IUIAutomation = match unsafe {
-            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-        } {
-            Ok(automation) => automation,
-            Err(error) => {
-                self.store.lock().unwrap().remove(&key);
-                tracing::debug!(target: "uia", "UIA comparison initialization failed: {error}");
-                return transient_full(&tree.nodes, FullResyncReason::ProviderInvalidated, request);
-            }
-        };
-
         let lineage_state = {
             let mut store = self.store.lock().unwrap();
             if !store.lineages.contains_key(&key) {
                 store.ensure_capacity();
-                store
-                    .lineages
-                    .insert(key.clone(), WindowsLineageEntry::new(request.projection_version == cua_driver_core::observation_revision::APP_ACCESSIBILITY_PROJECTION_VERSION)?);
+                store.lineages.insert(
+                    key.clone(),
+                    WindowsLineageEntry::new(
+                        request.projection_version
+                            == cua_driver_core::observation_revision::APP_ACCESSIBILITY_PROJECTION_VERSION,
+                    )?,
+                );
             }
             store.touch(&key);
             store
@@ -231,36 +193,11 @@ impl WindowsObservationRevisions {
                 .state
                 .clone()
         };
-        // UIA provider calls can block. Serialize only this lineage while
-        // comparing native elements so target/session cleanup and unrelated
-        // observations never wait on a provider-owned COM call.
         let mut lineage = lineage_state.lock().unwrap();
 
-        let previous = lineage
-            .identities
-            .iter()
-            .map(|(runtime_id, identity)| (runtime_id.clone(), identity.stable_id))
-            .collect::<HashMap<_, _>>();
-        let previous_ptrs = lineage
-            .identities
-            .iter()
-            .map(|(runtime_id, identity)| (runtime_id.clone(), identity.element.as_ptr()))
-            .collect::<HashMap<_, _>>();
-        let stable_ids = reconcile_runtime_ids(
-            &previous,
-            &runtime_ids,
-            &mut lineage.next_native_identity,
-            |runtime_id, current_index| {
-                let previous_ptr = previous_ptrs
-                    .get(runtime_id)
-                    .expect("candidate came from identities");
-                compare_elements(
-                    &automation,
-                    *previous_ptr,
-                    tree.nodes[current_index].element_ptr,
-                )
-            },
-        );
+        let previous = std::mem::take(&mut lineage.identities);
+        let stable_ids =
+            reconcile_runtime_ids(&previous, &runtime_ids, &mut lineage.next_native_identity);
 
         let captured = tree
             .nodes
@@ -298,6 +235,7 @@ impl WindowsObservationRevisions {
         let result = match observed {
             Ok(result) => result,
             Err(error) => {
+                lineage.identities = previous;
                 drop(lineage);
                 self.store
                     .lock()
@@ -308,17 +246,14 @@ impl WindowsObservationRevisions {
         };
 
         let mut next_identities = HashMap::with_capacity(tree.nodes.len());
-        for ((node, runtime_id), stable_id) in tree.nodes.iter().zip(runtime_ids).zip(stable_ids) {
+        for (runtime_id, stable_id) in runtime_ids.into_iter().zip(stable_ids) {
             let Some(runtime_id) = runtime_id else {
                 continue;
             };
             if runtime_id_counts.get(&runtime_id) != Some(&1) {
                 continue;
             }
-            let Ok(element) = (unsafe { RetainedUiaElement::retain(node.element_ptr) }) else {
-                continue;
-            };
-            next_identities.insert(runtime_id, NativeIdentity { stable_id, element });
+            next_identities.insert(runtime_id, stable_id);
         }
         lineage.identities = next_identities;
         drop(lineage);
@@ -424,26 +359,6 @@ fn transient_full(
         .map_err(|error| error.to_string())
 }
 
-fn compare_elements(
-    automation: &IUIAutomation,
-    previous_ptr: usize,
-    current_ptr: usize,
-) -> Result<bool, String> {
-    if previous_ptr == 0 || current_ptr == 0 {
-        return Err("UIA comparison received a null element".into());
-    }
-    unsafe {
-        let previous =
-            std::mem::ManuallyDrop::new(IUIAutomationElement::from_raw(previous_ptr as *mut _));
-        let current =
-            std::mem::ManuallyDrop::new(IUIAutomationElement::from_raw(current_ptr as *mut _));
-        automation
-            .CompareElements(&*previous, &*current)
-            .map(|same| same.as_bool())
-            .map_err(|error| error.to_string())
-    }
-}
-
 fn runtime_id_counts(runtime_ids: &[Option<Vec<i32>>]) -> HashMap<Vec<i32>, usize> {
     let mut counts = HashMap::new();
     for runtime_id in runtime_ids.iter().flatten() {
@@ -452,33 +367,24 @@ fn runtime_id_counts(runtime_ids: &[Option<Vec<i32>>]) -> HashMap<Vec<i32>, usiz
     counts
 }
 
+/// Match current nodes' cached `RuntimeId`s against the previous observation's
+/// `RuntimeId -> stable_id` map using direct local slice equality.
+///
+/// Any missing, empty, or duplicated `RuntimeId` receives a fresh local
+/// identity so `ObservationLineage` never encounters duplicate identities.
 fn reconcile_runtime_ids(
     previous: &HashMap<Vec<i32>, u64>,
     current: &[Option<Vec<i32>>],
     next_identity: &mut u64,
-    mut compare: impl FnMut(&[i32], usize) -> Result<bool, String>,
 ) -> Vec<u64> {
     let counts = runtime_id_counts(current);
     current
         .iter()
-        .enumerate()
-        .map(|(index, runtime_id)| {
+        .map(|runtime_id| {
             if let Some(runtime_id) = runtime_id {
-                if counts.get(runtime_id) != Some(&1) {
-                    let stable_id = *next_identity;
-                    *next_identity += 1;
-                    return stable_id;
-                }
-                if let Some(stable_id) = previous.get(runtime_id) {
-                    match compare(runtime_id, index) {
-                        Ok(true) => return *stable_id,
-                        Ok(false) => {}
-                        Err(error) => {
-                            tracing::debug!(
-                                target: "uia",
-                                "CompareElements failed for one node; replacing its identity: {error}"
-                            );
-                        }
+                if !runtime_id.is_empty() && counts.get(runtime_id) == Some(&1) {
+                    if let Some(&stable_id) = previous.get(runtime_id) {
+                        return stable_id;
                     }
                 }
             }
@@ -492,6 +398,9 @@ fn reconcile_runtime_ids(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cua_driver_core::observation_revision::{
+        ObservationMode, ACCESSIBILITY_SERIALIZER_VERSION, APP_ACCESSIBILITY_PROJECTION_VERSION,
+    };
 
     #[test]
     fn only_budget_truncation_is_a_complete_read() {
@@ -503,6 +412,8 @@ mod tests {
             truncated: true,
             incomplete_notes: vec!["uia_max_elements_reached".into()],
         };
+        assert!(tree.read_complete());
+        tree.incomplete_notes = vec!["uia_walk_budget_exceeded".into()];
         assert!(tree.read_complete());
         tree.incomplete_notes.push("provider_unresponsive".into());
         assert!(!tree.read_complete());
@@ -549,22 +460,11 @@ mod tests {
                 element_index: Some(0),
                 control_type: "Button".into(),
                 name: Some("Retry".into()),
-                value: None,
                 automation_id: Some("retry".into()),
-                help_text: None,
                 actions: vec!["invoke".into()],
                 runtime_id: Some(vec![1]),
                 enabled: Some(true),
-                selected: None,
-                modal: None,
-                element_ptr: 0,
-                center_x: 0,
-                center_y: 0,
-                rect: None,
-                msaa_role: None,
-                depth: 0,
-                parent_element_index: None,
-                in_web_content: false,
+                ..Default::default()
             }],
             backend: UiaBackend::Uia,
             complete: false,
@@ -585,55 +485,138 @@ mod tests {
     }
 
     #[test]
-    fn runtime_id_candidate_requires_native_confirmation() {
-        let previous = HashMap::from([(vec![1, 2], 9)]);
+    fn local_runtime_id_equality_reuses_existing_identities_without_com() {
+        let previous = HashMap::from([(vec![42, 1001, 2], 9)]);
         let mut next = 10;
-        let same =
-            reconcile_runtime_ids(&previous, &[Some(vec![1, 2])], &mut next, |_, _| Ok(true));
+        let same = reconcile_runtime_ids(&previous, &[Some(vec![42, 1001, 2])], &mut next);
         assert_eq!(same, vec![9]);
         assert_eq!(next, 10);
 
-        let recreated =
-            reconcile_runtime_ids(&previous, &[Some(vec![1, 2])], &mut next, |_, _| Ok(false));
-        assert_eq!(recreated, vec![10]);
+        let different = reconcile_runtime_ids(&previous, &[Some(vec![42, 1001, 3])], &mut next);
+        assert_eq!(different, vec![10]);
         assert_eq!(next, 11);
     }
 
     #[test]
-    fn insertion_and_reorder_keep_confirmed_existing_identities() {
+    fn insertion_and_reorder_keep_matching_runtime_ids() {
         let previous = HashMap::from([(vec![1], 4), (vec![2], 5)]);
         let mut next = 6;
         let identities = reconcile_runtime_ids(
             &previous,
             &[Some(vec![2]), Some(vec![3]), Some(vec![1])],
             &mut next,
-            |_, _| Ok(true),
         );
         assert_eq!(identities, vec![5, 6, 4]);
         assert_eq!(next, 7);
     }
 
     #[test]
-    fn unavailable_or_ambiguous_identities_are_replaced_locally() {
+    fn unavailable_empty_or_ambiguous_runtime_ids_are_replaced_locally() {
         let previous = HashMap::from([(vec![1], 4), (vec![2], 5)]);
         let mut next = 6;
         assert_eq!(
             reconcile_runtime_ids(
                 &previous,
-                &[Some(vec![1]), None, Some(vec![1]), Some(vec![2])],
+                &[
+                    Some(vec![1]),
+                    None,
+                    Some(vec![]),
+                    Some(vec![1]),
+                    Some(vec![2]),
+                ],
                 &mut next,
-                |_, _| Ok(true),
             ),
-            vec![6, 7, 8, 5]
-        );
-        assert_eq!(next, 9);
-
-        assert_eq!(
-            reconcile_runtime_ids(&previous, &[Some(vec![1])], &mut next, |_, _| Err(
-                "provider disconnected".into()
-            ),),
-            vec![9]
+            vec![6, 7, 8, 9, 5]
         );
         assert_eq!(next, 10);
+    }
+
+    #[test]
+    fn observe_reconciles_runtime_ids_and_emits_no_change_and_diff() {
+        let revisions = WindowsObservationRevisions::new();
+        let session = ObservationSessionIdentity {
+            runtime_scope: "runtime".into(),
+            session_id: "session".into(),
+            transport_session_id: "transport".into(),
+        };
+        let make_tree = |focused: bool, expanded: Option<bool>| UiaTreeResult {
+            tree_markdown: String::new(),
+            nodes: vec![
+                UiaNode {
+                    control_type: "Window".into(),
+                    name: Some("App".into()),
+                    runtime_id: Some(vec![42, 1]),
+                    element_ptr: 1,
+                    depth: 0,
+                    ..Default::default()
+                },
+                UiaNode {
+                    element_index: Some(0),
+                    control_type: "Button".into(),
+                    name: Some("?".into()),
+                    full_description: Some("Help".into()),
+                    help_text: Some("Help".into()),
+                    actions: vec!["invoke".into()],
+                    runtime_id: Some(vec![42, 2]),
+                    enabled: Some(true),
+                    focused: Some(focused),
+                    expanded,
+                    element_ptr: 2,
+                    depth: 1,
+                    ..Default::default()
+                },
+            ],
+            backend: UiaBackend::Uia,
+            complete: true,
+            truncated: false,
+            incomplete_notes: vec![],
+        };
+
+        let req1 = ObservationRevisionRequest {
+            version: 1,
+            serializer_version: ACCESSIBILITY_SERIALIZER_VERSION.into(),
+            projection_version: APP_ACCESSIBILITY_PROJECTION_VERSION.into(),
+            base_revision_id: None,
+            force_full: false,
+            pin: false,
+        };
+        let rev1 = revisions
+            .observe(session.clone(), 42, 7, 5000, 25, &make_tree(false, None), &req1)
+            .unwrap();
+        assert_eq!(rev1.mode, ObservationMode::Full);
+        assert!(rev1.stable_element_ids);
+        assert_eq!(rev1.nodes[0].element_id, 0);
+        assert_eq!(rev1.nodes[1].element_id, 1);
+        assert_eq!(rev1.nodes[1].body, r#"Button "?" desc="Help""#);
+
+        let req2 = ObservationRevisionRequest {
+            base_revision_id: Some(rev1.revision_id.clone()),
+            ..req1.clone()
+        };
+        let rev2 = revisions
+            .observe(session.clone(), 42, 7, 5000, 25, &make_tree(false, None), &req2)
+            .unwrap();
+        assert_eq!(rev2.mode, ObservationMode::NoChange);
+        assert_eq!(rev2.nodes[1].element_id, 1);
+
+        let req3 = ObservationRevisionRequest {
+            base_revision_id: Some(rev2.revision_id.clone()),
+            ..req1
+        };
+        let rev3 = revisions
+            .observe(
+                session,
+                42,
+                7,
+                5000,
+                25,
+                &make_tree(true, Some(true)),
+                &req3,
+            )
+            .unwrap();
+        assert_ne!(rev3.mode, ObservationMode::NoChange);
+        assert_eq!(rev3.nodes[1].element_id, 1);
+        assert!(rev3.nodes[1].body.contains("focused"));
+        assert!(rev3.nodes[1].body.contains("expanded"));
     }
 }

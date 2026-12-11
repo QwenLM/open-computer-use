@@ -6,8 +6,84 @@ use super::UiaNode;
 use cua_driver_core::element_cache::ElementCacheCore;
 use cua_driver_core::element_token::{ResolvedElement, SnapshotBinding};
 use std::sync::{Arc, Weak};
-use windows::core::Interface;
-use windows::Win32::UI::Accessibility::{IAccessible, IUIAutomationElement};
+use windows::core::{Interface, BSTR};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+use windows::Win32::UI::Accessibility::{
+    IAccessible, IUIAutomationCondition, IUIAutomationElement, TreeScope_Subtree,
+    UIA_AutomationIdPropertyId, UIA_NamePropertyId,
+};
+
+/// HRESULT for `UIA_E_ELEMENTNOTAVAILABLE` (`0x80040201`).
+const UIA_E_ELEMENTNOTAVAILABLE_CODE: u32 = 0x8004_0201;
+
+/// Maximum number of `FindAll` candidates scanned during a bounded stale-element
+/// refetch. Keeps recovery fast and deterministic even on dense web trees.
+const MAX_REFETCH_CANDIDATES: i32 = 64;
+
+/// Structural identity signature used strictly for dual-unique live UIA refetch
+/// when a cached `IUIAutomationElement` returns `UIA_E_ELEMENTNOTAVAILABLE`.
+/// Deliberately excludes transient value/focus state while requiring exact
+/// control type + identifying metadata equality.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElementRefetchSignature {
+    pub control_type: String,
+    pub name: Option<String>,
+    pub automation_id: Option<String>,
+}
+
+impl ElementRefetchSignature {
+    pub fn from_node(node: &UiaNode) -> Self {
+        Self {
+            control_type: node.control_type.clone(),
+            name: node.name.clone(),
+            automation_id: node.automation_id.clone(),
+        }
+    }
+
+    /// Never refetch anonymous unlabeled controls (e.g. unnamed Group/Button).
+    pub fn has_identifying_anchor(&self) -> bool {
+        [self.name.as_deref(), self.automation_id.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|s| !s.trim().is_empty())
+    }
+}
+
+/// Pure dual-unique refetch selector: succeeds ONLY when the target signature
+/// carries a non-empty anchor, appears exactly once in `old_signatures`, and
+/// appears exactly once in `fresh_signatures`.
+pub fn select_unique_refetch_index(
+    old_signatures: &[ElementRefetchSignature],
+    target_index: usize,
+    fresh_signatures: &[ElementRefetchSignature],
+) -> Option<usize> {
+    let target = old_signatures.get(target_index)?;
+    if !target.has_identifying_anchor() {
+        return None;
+    }
+    if old_signatures.iter().filter(|sig| *sig == target).count() != 1 {
+        return None;
+    }
+    let mut matched: Option<usize> = None;
+    for (idx, sig) in fresh_signatures.iter().enumerate() {
+        if sig == target {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(idx);
+        }
+    }
+    matched
+}
+
+fn non_empty_trimmed(raw: String) -> Option<String> {
+    if raw.trim().is_empty() {
+        None
+    } else {
+        Some(raw)
+    }
+}
 
 /// An extra COM reference for an action that can outlive its snapshot view.
 pub struct RetainedElement {
@@ -93,6 +169,8 @@ pub struct CachedSnapshot {
     pub msaa_roles: Vec<Option<i32>>,
     /// element_index → semantic actions advertised by the captured provider.
     pub actions: Vec<Vec<String>>,
+    /// Parallel structural signature table for strict dual-unique stale refetch.
+    pub signatures: Vec<ElementRefetchSignature>,
 }
 
 impl Drop for CachedSnapshot {
@@ -160,6 +238,10 @@ impl ElementCache {
         let rects: Vec<Option<(i32, i32, i32, i32)>> = actionable.iter().map(|n| n.rect).collect();
         let msaa_roles: Vec<Option<i32>> = actionable.iter().map(|n| n.msaa_role).collect();
         let actions = actionable.iter().map(|node| node.actions.clone()).collect();
+        let signatures = actionable
+            .iter()
+            .map(|node| ElementRefetchSignature::from_node(node))
+            .collect();
         let snapshot = Arc::new(CachedSnapshot {
             kind,
             elements,
@@ -167,6 +249,7 @@ impl ElementCache {
             rects,
             msaa_roles,
             actions,
+            signatures,
         });
         self.publish_for_session(pid, hwnd, snapshot, session)
     }
@@ -271,6 +354,150 @@ impl BoundElementCache {
         .flatten()
     }
 
+    /// Retain from the bound snapshot, and if the cached UIA element is already
+    /// invalidated (`UIA_E_ELEMENTNOTAVAILABLE`), attempt a bounded dual-unique
+    /// live refetch inside the exact same `(pid, hwnd)` window without altering
+    /// any published snapshot or element ID namespace.
+    ///
+    /// If the cached element is still alive, or if the element is not uniquely
+    /// identifiable in both the bound snapshot and the live window, returns the
+    /// original `RetainedElement` unchanged (preserving fail-closed semantics).
+    pub fn get_element_retained_or_refetch(
+        &self,
+        pid: u32,
+        hwnd: u64,
+        element_index: usize,
+    ) -> Option<RetainedElement> {
+        let retained = self.get_element_retained(pid, hwnd, element_index)?;
+        if !retained.is_uia() || retained.as_ptr() == 0 {
+            return Some(retained);
+        }
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let elem = std::mem::ManuallyDrop::new(unsafe {
+            IUIAutomationElement::from_raw(retained.as_ptr() as *mut _)
+        });
+        let stale = matches!(
+            unsafe { elem.CurrentControlType() },
+            Err(ref err) if err.code().0 as u32 == UIA_E_ELEMENTNOTAVAILABLE_CODE
+        );
+        if !stale {
+            return Some(retained);
+        }
+        if let Some(fresh) = self.refetch_stale_element(pid, hwnd, element_index) {
+            return Some(fresh);
+        }
+        Some(retained)
+    }
+
+    /// Perform a read-only bounded `FindAll` refetch inside `hwnd` when the
+    /// cached UIA element is stale. Succeeds ONLY when the target signature has
+    /// a non-empty anchor, appears exactly once in the bound snapshot, and
+    /// matches exactly once in the live window.
+    pub fn refetch_stale_element(
+        &self,
+        pid: u32,
+        hwnd: u64,
+        element_index: usize,
+    ) -> Option<RetainedElement> {
+        let target_sig = self
+            .with_snapshot(&CacheKey { pid, hwnd }, |s| {
+                if s.kind != SnapshotKind::Uia {
+                    return None;
+                }
+                let sig = s.signatures.get(element_index)?;
+                if !sig.has_identifying_anchor() {
+                    return None;
+                }
+                if s.signatures.iter().filter(|cand| *cand == sig).count() != 1 {
+                    return None;
+                }
+                Some(sig.clone())
+            })
+            .flatten()?;
+
+        if crate::win32::window_owner_pid(hwnd) != Some(pid) {
+            return None;
+        }
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let automation = crate::uia::create_uia_automation().ok()?;
+            let root = automation.ElementFromHandle(HWND(hwnd as *mut _)).ok()?;
+            let condition: IUIAutomationCondition =
+                match (target_sig.name.as_deref(), target_sig.automation_id.as_deref()) {
+                    (Some(name), Some(aid))
+                        if !name.trim().is_empty() && !aid.trim().is_empty() =>
+                    {
+                        let name_cond = automation
+                            .CreatePropertyCondition(UIA_NamePropertyId, &BSTR::from(name).into())
+                            .ok()?;
+                        let aid_cond = automation
+                            .CreatePropertyCondition(
+                                UIA_AutomationIdPropertyId,
+                                &BSTR::from(aid).into(),
+                            )
+                            .ok()?;
+                        automation.CreateAndCondition(&name_cond, &aid_cond).ok()?
+                    }
+                    (_, Some(aid)) if !aid.trim().is_empty() => automation
+                        .CreatePropertyCondition(
+                            UIA_AutomationIdPropertyId,
+                            &BSTR::from(aid).into(),
+                        )
+                        .ok()?,
+                    (Some(name), _) if !name.trim().is_empty() => automation
+                        .CreatePropertyCondition(UIA_NamePropertyId, &BSTR::from(name).into())
+                        .ok()?,
+                    _ => return None,
+                };
+
+            let matches = root.FindAll(TreeScope_Subtree, &condition).ok()?;
+            let len = matches.Length().ok()?;
+            if len <= 0 || len > MAX_REFETCH_CANDIDATES {
+                return None;
+            }
+
+            let mut matched_elem: Option<IUIAutomationElement> = None;
+            for i in 0..len {
+                let Ok(cand) = matches.GetElement(i) else {
+                    continue;
+                };
+                let Ok(ct) = cand.CurrentControlType() else {
+                    continue;
+                };
+                let control_type = crate::uia::control_type_name(ct.0);
+                if control_type != target_sig.control_type {
+                    continue;
+                }
+                let name = cand
+                    .CurrentName()
+                    .ok()
+                    .and_then(|b| non_empty_trimmed(b.to_string()));
+                let automation_id = cand
+                    .CurrentAutomationId()
+                    .ok()
+                    .and_then(|b| non_empty_trimmed(b.to_string()));
+                let cand_sig = ElementRefetchSignature {
+                    control_type,
+                    name,
+                    automation_id,
+                };
+                if cand_sig == target_sig {
+                    if matched_elem.is_some() {
+                        // Ambiguous in live window -> fail closed.
+                        return None;
+                    }
+                    matched_elem = Some(cand);
+                }
+            }
+
+            matched_elem.map(|elem| RetainedElement {
+                ptr: elem.into_raw() as usize,
+                kind: SnapshotKind::Uia,
+            })
+        }
+    }
+
     pub fn get_element_center(
         &self,
         pid: u32,
@@ -287,7 +514,7 @@ impl BoundElementCache {
     /// The caller owns the no-activation guard for background delivery.
     pub fn focus_element(&self, pid: u32, hwnd: u64, element_index: usize) -> anyhow::Result<()> {
         let retained = self
-            .get_element_retained(pid, hwnd, element_index)
+            .get_element_retained_or_refetch(pid, hwnd, element_index)
             .ok_or_else(|| anyhow::anyhow!("element [{element_index}] is not in the UIA cache"))?;
         if !retained.is_uia() {
             anyhow::bail!("element [{element_index}] is an MSAA element, not a UIA element");
@@ -298,6 +525,17 @@ impl BoundElementCache {
         let result = unsafe { element.SetFocus() };
         // `retained` owns the AddRef; `from_raw` borrows that same pointer.
         std::mem::forget(element);
+        if let Err(ref err) = result {
+            if err.code().0 as u32 == UIA_E_ELEMENTNOTAVAILABLE_CODE {
+                if let Some(fresh) = self.refetch_stale_element(pid, hwnd, element_index) {
+                    let fresh_elem = std::mem::ManuallyDrop::new(unsafe {
+                        IUIAutomationElement::from_raw(fresh.as_ptr() as *mut _)
+                    });
+                    return unsafe { fresh_elem.SetFocus() }
+                        .map_err(|e| anyhow::anyhow!("UIA SetFocus failed: {e}"));
+                }
+            }
+        }
         result.map_err(|e| anyhow::anyhow!("UIA SetFocus failed: {e}"))
     }
 
@@ -307,7 +545,7 @@ impl BoundElementCache {
         hwnd: u64,
         element_index: usize,
     ) -> Option<bool> {
-        let retained = self.get_element_retained(pid, hwnd, element_index)?;
+        let retained = self.get_element_retained_or_refetch(pid, hwnd, element_index)?;
         if !retained.is_uia() {
             return None;
         }

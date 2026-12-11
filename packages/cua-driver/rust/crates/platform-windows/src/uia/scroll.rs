@@ -37,11 +37,9 @@ use std::thread::sleep;
 use std::time::Duration;
 
 use windows::core::Interface;
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
-};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationScrollItemPattern,
+    IUIAutomation, IUIAutomationElement, IUIAutomationScrollItemPattern,
     IUIAutomationScrollPattern, ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement,
     ScrollAmount_NoAmount, ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement,
     UIA_ScrollItemPatternId, UIA_ScrollPatternId,
@@ -56,10 +54,8 @@ pub unsafe fn element_is_offscreen(element_ptr: usize) -> Option<bool> {
         return None;
     }
     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    let elem: IUIAutomationElement = IUIAutomationElement::from_raw(element_ptr as *mut _);
-    let result = elem.CurrentIsOffscreen().ok().map(|value| value.as_bool());
-    std::mem::forget(elem);
-    result
+    let elem = std::mem::ManuallyDrop::new(IUIAutomationElement::from_raw(element_ptr as *mut _));
+    elem.CurrentIsOffscreen().ok().map(|value| value.as_bool())
 }
 
 /// Ask the UIA element behind `element_ptr` to scroll itself into view, then
@@ -93,7 +89,7 @@ pub unsafe fn scroll_into_view_and_recenter(
     // RPC_E_CHANGED_MODE, which the `let _ =` swallows.
     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
 
-    let elem: IUIAutomationElement = IUIAutomationElement::from_raw(element_ptr as *mut _);
+    let elem = std::mem::ManuallyDrop::new(IUIAutomationElement::from_raw(element_ptr as *mut _));
 
     // A recentred point only counts if it actually lands inside the host window
     // - otherwise the coordinate tap would still miss. This mirrors the caller's
@@ -111,13 +107,10 @@ pub unsafe fn scroll_into_view_and_recenter(
         }
     };
 
-    let result = scroll_item_into_view(host_hwnd, &elem)
+    scroll_item_into_view(host_hwnd, &elem)
         .and_then(actionable)
-        .or_else(|| scroll_ancestors_into_view(host_hwnd, &elem).and_then(actionable));
-
-    // Don't Release the cache's ref - the RetainedElement guard owns it.
-    std::mem::forget(elem);
-    result
+        .or_else(|| scroll_ancestors_into_view(host_hwnd, &elem).and_then(actionable))
+        .or_else(|| wheel_scroll_into_view(host_hwnd, &elem).and_then(actionable))
 }
 
 /// Scroll a cached UIA scroll container in the requested direction.
@@ -135,7 +128,10 @@ pub unsafe fn scroll_element(
         anyhow::bail!("cached UIA scroll element is null");
     }
     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    let elem: IUIAutomationElement = IUIAutomationElement::from_raw(element_ptr as *mut _);
+    // Borrow the cache's retained COM reference via ManuallyDrop so early `?`
+    // returns never double-Release the pointer (which causes 0xC0000374 heap
+    // corruption on subsequent UIA cache operations).
+    let elem = std::mem::ManuallyDrop::new(IUIAutomationElement::from_raw(element_ptr as *mut _));
     let pattern = elem
         .GetCurrentPattern(UIA_ScrollPatternId)
         .map_err(|e| anyhow::anyhow!("UIA ScrollPattern unavailable: {e}"))?;
@@ -158,7 +154,6 @@ pub unsafe fn scroll_element(
         };
         result.map_err(|e| anyhow::anyhow!("UIA scroll failed: {e}"))?;
     }
-    std::mem::forget(elem);
     Ok(())
 }
 
@@ -170,6 +165,9 @@ unsafe fn scroll_item_into_view(host_hwnd: u64, elem: &IUIAutomationElement) -> 
     // non-XAML hosts) so a XAML host can't self-raise on the layout change.
     crate::uia::fg_bypass::run_with_uwp_bypass(host_hwnd as isize, || scroll_item.ScrollIntoView())
         .ok()?;
+    // Allow Chromium/Electron/XAML containers to repaint and update bounding
+    // rectangles before re-reading geometry and IsOffscreen.
+    sleep(Duration::from_millis(80));
     let rect = elem.CurrentBoundingRectangle().ok()?;
     Some(((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2))
 }
@@ -183,8 +181,7 @@ unsafe fn scroll_ancestors_into_view(
 ) -> Option<(i32, i32)> {
     // COM is already initialized by `scroll_into_view_and_recenter` (this fn's
     // only caller), so no redundant `CoInitializeEx` here.
-    let automation: IUIAutomation =
-        CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+    let automation: IUIAutomation = crate::uia::create_uia_automation().ok()?;
     let walker = automation.ControlViewWalker().ok()?;
 
     // Collect every vertically-scrollable ancestor. Nested controls are common:
@@ -217,6 +214,7 @@ unsafe fn scroll_ancestors_into_view(
         // its viewport. If UIA still marks the target off-screen, continue with
         // the next outer scrollable ancestor.
         let mut last_dir = 0i32;
+        let mut did_scroll = false;
         for _ in 0..60 {
             let tr = elem.CurrentBoundingRectangle().ok()?;
             let tcy = (tr.top + tr.bottom) / 2;
@@ -237,8 +235,12 @@ unsafe fn scroll_ancestors_into_view(
             if scrolled.is_err() {
                 break;
             }
+            did_scroll = true;
             last_dir = dir;
             sleep(Duration::from_millis(15));
+        }
+        if did_scroll {
+            sleep(Duration::from_millis(80));
         }
         let rect = elem.CurrentBoundingRectangle().ok()?;
         let center = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
@@ -253,4 +255,119 @@ unsafe fn scroll_ancestors_into_view(
 
     let rect = elem.CurrentBoundingRectangle().ok()?;
     Some(((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2))
+}
+
+/// Wheel ticks magnitude for one bounded offscreen-reveal wheel step.
+const WHEEL_REVEAL_TICKS: i32 = 5;
+/// Maximum number of bounded wheel steps attempted before refusing.
+const WHEEL_REVEAL_MAX_ATTEMPTS: usize = 2;
+
+/// Determine vertical wheel ticks from the element's live vertical center `cy`
+/// relative to the host window's vertical bounds `[win_top, win_bottom]`.
+///
+/// - `cy > win_bottom` → wheel down (negative ticks in `MOUSEEVENTF_WHEEL`)
+/// - `cy < win_top` → wheel up (positive ticks)
+/// - `win_top <= cy <= win_bottom` → `None` (no clear direction; do not scroll)
+fn vertical_wheel_ticks_for_offscreen(cy: i32, win_top: i32, win_bottom: i32) -> Option<i32> {
+    if win_bottom <= win_top {
+        return None;
+    }
+    if cy > win_bottom {
+        Some(-WHEEL_REVEAL_TICKS)
+    } else if cy < win_top {
+        Some(WHEEL_REVEAL_TICKS)
+    } else {
+        None
+    }
+}
+
+/// Strategy 3: bounded wheel scroll inside the host window center for overflow
+/// containers (common in Chromium/Electron `<div>` scrollers) where UIA
+/// `ScrollItemPattern` / `ScrollPattern` no-op.
+///
+/// Only runs when the host window is unoccluded at its center and the target
+/// element's live bounding rectangle gives an unambiguous vertical direction.
+unsafe fn wheel_scroll_into_view(
+    host_hwnd: u64,
+    elem: &IUIAutomationElement,
+) -> Option<(i32, i32)> {
+    use windows::Win32::Foundation::{HWND, POINT, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetWindowRect, WindowFromPoint, GA_ROOT,
+    };
+
+    if crate::input::send_input_blocked_by_uipi(host_hwnd).is_some() {
+        return None;
+    }
+    let host = HWND(host_hwnd as *mut _);
+    let mut win_rect = RECT::default();
+    if GetWindowRect(host, &mut win_rect).is_err() {
+        return None;
+    }
+    if win_rect.right <= win_rect.left || win_rect.bottom <= win_rect.top {
+        return None;
+    }
+    let win_cx = (win_rect.left + win_rect.right) / 2;
+    let win_cy = (win_rect.top + win_rect.bottom) / 2;
+
+    // Never send a wheel event into an occluding window covering `host`.
+    let top_at_center = WindowFromPoint(POINT { x: win_cx, y: win_cy });
+    if top_at_center.0.is_null() {
+        return None;
+    }
+    let top_root = GetAncestor(top_at_center, GA_ROOT);
+    let host_root = GetAncestor(host, GA_ROOT);
+    if top_root.0.is_null() || top_root != host_root {
+        return None;
+    }
+
+    for _ in 0..WHEEL_REVEAL_MAX_ATTEMPTS {
+        let rect = elem.CurrentBoundingRectangle().ok()?;
+        if rect.right <= rect.left && rect.bottom <= rect.top {
+            return None;
+        }
+        let cy = (rect.top + rect.bottom) / 2;
+        let ticks = vertical_wheel_ticks_for_offscreen(cy, win_rect.top, win_rect.bottom)?;
+        if crate::input::send_wheel_synthesized(win_cx, win_cy, ticks, false).is_err() {
+            return None;
+        }
+        sleep(Duration::from_millis(80));
+        let updated = elem.CurrentBoundingRectangle().ok()?;
+        let center = (
+            (updated.left + updated.right) / 2,
+            (updated.top + updated.bottom) / 2,
+        );
+        let visible = elem
+            .CurrentIsOffscreen()
+            .map(|value| !value.as_bool())
+            .unwrap_or(true);
+        if visible && crate::input::point_in_window_bounds(host_hwnd, center.0, center.1) {
+            return Some(center);
+        }
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{vertical_wheel_ticks_for_offscreen, WHEEL_REVEAL_TICKS};
+
+    #[test]
+    fn wheel_direction_requires_clear_vertical_offscreen_position() {
+        assert_eq!(
+            vertical_wheel_ticks_for_offscreen(950, 100, 800),
+            Some(-WHEEL_REVEAL_TICKS)
+        );
+        assert_eq!(
+            vertical_wheel_ticks_for_offscreen(40, 100, 800),
+            Some(WHEEL_REVEAL_TICKS)
+        );
+        // Inside vertical window bounds -> no unambiguous direction.
+        assert_eq!(vertical_wheel_ticks_for_offscreen(450, 100, 800), None);
+        assert_eq!(vertical_wheel_ticks_for_offscreen(100, 100, 800), None);
+        assert_eq!(vertical_wheel_ticks_for_offscreen(800, 100, 800), None);
+        // Degenerate window rect -> refused.
+        assert_eq!(vertical_wheel_ticks_for_offscreen(950, 500, 500), None);
+    }
 }

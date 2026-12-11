@@ -220,7 +220,8 @@ pub fn wait_for_focused_descendant(hwnd: u64, timeout: Duration) -> Option<u64> 
     }
 }
 
-/// Post a Unicode character as WM_CHAR.
+/// Post a Unicode character as WM_CHAR (two consecutive messages for non-BMP
+/// characters encoded as a UTF-16 surrogate pair).
 pub fn post_char(hwnd: u64, ch: char) -> Result<()> {
     if let Some(msg) = crate::input::post_message_blocked_by_uipi(hwnd) {
         anyhow::bail!(msg);
@@ -229,9 +230,11 @@ pub fn post_char(hwnd: u64, ch: char) -> Result<()> {
     // don't forward WM_CHAR to embedded editor children (Scintilla, RichEdit).
     let h_parent = HWND(hwnd as *mut _);
     let h = focused_descendant(h_parent).unwrap_or(h_parent);
-    let code = ch as u32 as usize;
-    unsafe {
-        PostMessageW(h, WM_CHAR, WPARAM(code), LPARAM(1))?;
+    let mut buf = [0u16; 2];
+    for unit in ch.encode_utf16(&mut buf) {
+        unsafe {
+            PostMessageW(h, WM_CHAR, WPARAM(*unit as usize), LPARAM(1))?;
+        }
     }
     Ok(())
 }
@@ -319,9 +322,11 @@ pub fn post_type_text_with_delay(hwnd: u64, text: &str, inter_char_ms: u64) -> R
             }
             _ => {
                 prev_was_cr = false;
-                let code = ch as u32 as usize;
-                unsafe {
-                    PostMessageW(h, WM_CHAR, WPARAM(code), LPARAM(1))?;
+                let mut buf = [0u16; 2];
+                for unit in ch.encode_utf16(&mut buf) {
+                    unsafe {
+                        PostMessageW(h, WM_CHAR, WPARAM(*unit as usize), LPARAM(1))?;
+                    }
                 }
                 sleep(Duration::from_millis(KEY_DELAY_MS + inter_char_ms));
             }
@@ -430,6 +435,94 @@ pub fn send_key_synthesized(hwnd: u64, key: &str, modifiers: &[&str]) -> Result<
     send_key_synthesized_after_focus(hwnd, key, modifiers, || Ok(()))
 }
 
+/// Returns `true` when pressing `(key_vk, mod_vks)` is a Windows shell /
+/// window-switching chord (`Alt+Tab`, `Alt+Esc`, `Ctrl+Esc`, or any key/chord
+/// involving `VK_LWIN`/`VK_RWIN`) where focus intentionally leaves the initial
+/// foreground window. Waiting on `GetKeyState(0xE8)` drain on the old attached
+/// thread would stall for 2 s once Task Switcher or Start takes focus.
+pub(crate) fn is_window_switching_chord(key_vk: VIRTUAL_KEY, mod_vks: &[VIRTUAL_KEY]) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU,
+        VK_RWIN, VK_TAB,
+    };
+    let has_win = matches!(key_vk, VK_LWIN | VK_RWIN)
+        || mod_vks.iter().any(|vk| matches!(*vk, VK_LWIN | VK_RWIN));
+    if has_win {
+        return true;
+    }
+    let has_alt = mod_vks
+        .iter()
+        .any(|vk| matches!(*vk, VK_MENU | VK_LMENU | VK_RMENU));
+    let has_ctrl = mod_vks
+        .iter()
+        .any(|vk| matches!(*vk, VK_CONTROL | VK_LCONTROL | VK_RCONTROL));
+    (has_alt && matches!(key_vk, VK_TAB | VK_ESCAPE)) || (has_ctrl && key_vk == VK_ESCAPE)
+}
+
+/// Build the `SendInput` `INPUT` sequence for a key chord: modifiers down,
+/// key down, key up, modifiers up (reverse order).
+fn build_chord_events(key_vk: VIRTUAL_KEY, mod_vks: &[VIRTUAL_KEY]) -> Vec<INPUT> {
+    let mut events: Vec<INPUT> = Vec::with_capacity(mod_vks.len() * 2 + 2);
+    for mvk in mod_vks {
+        events.push(key_input(*mvk, false));
+    }
+    events.push(key_input(key_vk, false));
+    events.push(key_input(key_vk, true));
+    for mvk in mod_vks.iter().rev() {
+        events.push(key_input(*mvk, true));
+    }
+    events
+}
+
+/// Dispatch a key chord via `SendInput` when the caller already holds the
+/// confirmed foreground transaction (e.g. `PasteTool` or `SetValueTool`
+/// keyboard fallback). Releases any stuck keys on short send.
+pub(crate) fn send_chord_already_foreground(key: &str, modifiers: &[&str]) -> Result<()> {
+    let key_vk = key_name_to_vk(key)?;
+    let mod_vks: Vec<VIRTUAL_KEY> = modifiers.iter().filter_map(|m| modifier_vk(m)).collect();
+    let events = build_chord_events(key_vk, &mod_vks);
+    let sent = unsafe { SendInput(&events, std::mem::size_of::<INPUT>() as i32) };
+    if sent as usize != events.len() {
+        let mut releases = vec![key_input(key_vk, true)];
+        releases.extend(mod_vks.iter().rev().map(|vk| key_input(*vk, true)));
+        let _ = unsafe { SendInput(&releases, std::mem::size_of::<INPUT>() as i32) };
+        bail!(
+            "SendInput inserted only {sent} of {} events.",
+            events.len()
+        );
+    }
+    Ok(())
+}
+
+/// Dispatch a desktop-scope key or hotkey chord directly to the system input
+/// queue via `SendInput` without attaching to the old foreground thread or
+/// waiting on the `0xE8` drain sentinel (desktop-scope shortcuts like
+/// `Alt+Tab`, `Win+*`, `Alt+Esc`, `Ctrl+Esc` intentionally move focus away
+/// from the initial foreground HWND).
+pub fn send_desktop_key_synthesized(key: &str, modifiers: &[&str]) -> Result<()> {
+    let key_vk = key_name_to_vk(key)?;
+    let mod_vks: Vec<VIRTUAL_KEY> = modifiers.iter().filter_map(|m| modifier_vk(m)).collect();
+    let events = build_chord_events(key_vk, &mod_vks);
+    let _foreground = FOREGROUND_TRANSACTION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _user_input = super::user_input::Guard::start()?;
+    super::user_input::checkpoint()?;
+    let sent = unsafe { SendInput(&events, std::mem::size_of::<INPUT>() as i32) };
+    if sent as usize != events.len() {
+        let mut releases = vec![key_input(key_vk, true)];
+        releases.extend(mod_vks.iter().rev().map(|vk| key_input(*vk, true)));
+        let _ = unsafe { SendInput(&releases, std::mem::size_of::<INPUT>() as i32) };
+        bail!(
+            "SendInput inserted only {sent} of {} events for desktop key delivery.",
+            events.len()
+        );
+    }
+    sleep(Duration::from_millis(40));
+    super::user_input::checkpoint()?;
+    Ok(())
+}
+
 /// Foreground key delivery with a target-specific focus step performed only
 /// after Windows has confirmed the exact top-level HWND as foreground.
 ///
@@ -452,36 +545,35 @@ pub fn send_key_synthesized_after_focus(
     }
     let key_vk = key_name_to_vk(key)?;
     let mod_vks: Vec<VIRTUAL_KEY> = modifiers.iter().filter_map(|m| modifier_vk(m)).collect();
+    let switches_focus = is_window_switching_chord(key_vk, &mod_vks);
 
     // Build the INPUT sequence: modifiers down, key down, key up, modifiers up
     // (reverse order). Each event sends the scancode + EXTENDEDKEY flag where
     // appropriate so apps that read scancodes (not virtual keys) work too.
-    let mut events: Vec<INPUT> = Vec::with_capacity(mod_vks.len() * 2 + 2);
-    for mvk in &mod_vks {
-        events.push(key_input(*mvk, false));
-    }
-    events.push(key_input(key_vk, false));
-    events.push(key_input(key_vk, true));
-    for mvk in mod_vks.iter().rev() {
-        events.push(key_input(*mvk, true));
-    }
+    let events = build_chord_events(key_vk, &mod_vks);
 
-    with_confirmed_foreground(target, "key delivery", focus, |_, _| unsafe {
-        let sent = SendInput(&events, std::mem::size_of::<INPUT>() as i32);
-        if sent as usize != events.len() {
-            let mut releases = vec![key_input(key_vk, true)];
-            releases.extend(mod_vks.iter().rev().map(|vk| key_input(*vk, true)));
-            let _ = SendInput(&releases, std::mem::size_of::<INPUT>() as i32);
-            bail!(
-                "SendInput inserted only {sent} of {} events. Likely cause: \
-                 the daemon is not at UIAccess integrity, so SetForegroundWindow \
-                 was rejected and the events landed on the wrong window. Run \
-                 hotkey through the cua-driver-uia worker.",
-                events.len()
-            );
-        }
-        Ok(())
-    })
+    with_confirmed_foreground_inner(
+        target,
+        "key delivery",
+        switches_focus,
+        focus,
+        |_, _| unsafe {
+            let sent = SendInput(&events, std::mem::size_of::<INPUT>() as i32);
+            if sent as usize != events.len() {
+                let mut releases = vec![key_input(key_vk, true)];
+                releases.extend(mod_vks.iter().rev().map(|vk| key_input(*vk, true)));
+                let _ = SendInput(&releases, std::mem::size_of::<INPUT>() as i32);
+                bail!(
+                    "SendInput inserted only {sent} of {} events. Likely cause: \
+                     the daemon is not at UIAccess integrity, so SetForegroundWindow \
+                     was rejected and the events landed on the wrong window. Run \
+                     hotkey through the cua-driver-uia worker.",
+                    events.len()
+                );
+            }
+            Ok(())
+        },
+    )
 }
 
 /// Foreground-delivery text entry: the `delivery_mode:"foreground"` rung for
@@ -499,6 +591,54 @@ pub fn send_text_synthesized(hwnd: u64, text: &str) -> Result<()> {
     send_text_synthesized_after_focus(hwnd, text, || Ok(()))
 }
 
+/// Send Unicode text batches via `SendInput` while the caller already holds a
+/// confirmed foreground transaction.
+pub(crate) fn send_text_batches_already_foreground(
+    text: &str,
+    attachment: Option<&InputQueueAttachment>,
+    foreground_target: crate::win32::windows::ForegroundTarget,
+) -> Result<()> {
+    let batches = text_batches(text, TEXT_BATCH_MAX_ITEMS);
+    let mut sent_units = 0usize;
+    unsafe {
+        for (batch_idx, batch) in batches.iter().enumerate() {
+            super::user_input::checkpoint()?;
+            let current = GetForegroundWindow();
+            if !crate::win32::foreground_matches_target_or_owned_window(
+                foreground_target,
+                current.0 as usize as u64,
+            ) {
+                bail!("foreground_lost: target changed after {sent_units} UTF-16 units; remaining text was not sent; observe before retrying");
+            }
+            if let Some(att) = attachment {
+                let events = batch_events(batch, true);
+                match att.send_and_await_read(&events, Duration::from_secs(2)) {
+                    UnitRead::Read => {}
+                    UnitRead::Short(sent) => {
+                        let releases = batch_release_events(batch, true);
+                        let _ = SendInput(&releases, std::mem::size_of::<INPUT>() as i32);
+                        bail!("text_delivery_stalled: only {sent} of {} events for batch {batch_idx} were inserted; no replay", events.len());
+                    }
+                    UnitRead::Stalled => bail!("text_delivery_stalled: target did not read batch {batch_idx} (after {sent_units} UTF-16 units); no replay; observe before retrying"),
+                }
+            } else {
+                let events = batch_events(batch, false);
+                let sent = SendInput(&events, std::mem::size_of::<INPUT>() as i32);
+                if (sent as usize) < events.len() {
+                    let releases = batch_release_events(batch, false);
+                    let _ = SendInput(&releases, std::mem::size_of::<INPUT>() as i32);
+                    bail!("text_delivery_stalled: only {sent} of {} events for batch {batch_idx} were inserted; no replay", events.len());
+                }
+                if batch_idx + 1 < batches.len() {
+                    sleep(Duration::from_millis(10));
+                }
+            }
+            sent_units += batch_utf16_len(batch);
+        }
+    }
+    Ok(())
+}
+
 /// Foreground Unicode delivery with child focus established after exact
 /// top-level activation and before `SendInput`.
 pub fn send_text_synthesized_after_focus(
@@ -513,33 +653,12 @@ pub fn send_text_synthesized_after_focus(
     if let Some(msg) = crate::input::send_input_blocked_by_uipi(hwnd) {
         bail!(msg);
     }
-    let units = text_units(text);
     with_confirmed_foreground(
         target,
         "text delivery",
         focus,
-        |attachment, foreground_target| unsafe {
-            let attachment = attachment.expect("attached input queue");
-            for (index, unit) in units.iter().enumerate() {
-                super::user_input::checkpoint()?;
-                let current = GetForegroundWindow();
-                if !crate::win32::foreground_matches_target_or_owned_window(
-                    foreground_target,
-                    current.0 as usize as u64,
-                ) {
-                    bail!("foreground_lost: target changed after {index} UTF-16 units; remaining text was not sent; observe before retrying");
-                }
-                match attachment.send_and_await_read(&unit_events(unit), Duration::from_secs(2)) {
-                UnitRead::Read => {},
-                UnitRead::Short(sent) => {
-                    let releases = [unit_events(unit)[1], sentinel_key_input(true)];
-                    let _ = SendInput(&releases, std::mem::size_of::<INPUT>() as i32);
-                    bail!("text_delivery_stalled: only {sent} events for unit {index} were inserted; no replay");
-                },
-                UnitRead::Stalled => bail!("text_delivery_stalled: target did not read unit {index}; no replay; observe before retrying"),
-            }
-            }
-            Ok(())
+        |attachment, foreground_target| {
+            send_text_batches_already_foreground(text, attachment, foreground_target)
         },
     )
 }
@@ -568,6 +687,19 @@ static FOREGROUND_TRANSACTION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub(crate) fn with_confirmed_foreground<T>(
     target: HWND,
     operation: &str,
+    focus: impl FnOnce() -> Result<()>,
+    body: impl FnOnce(
+        Option<&InputQueueAttachment>,
+        crate::win32::windows::ForegroundTarget,
+    ) -> Result<T>,
+) -> Result<T> {
+    with_confirmed_foreground_inner(target, operation, false, focus, body)
+}
+
+fn with_confirmed_foreground_inner<T>(
+    target: HWND,
+    operation: &str,
+    skip_drain_and_restore: bool,
     focus: impl FnOnce() -> Result<()>,
     body: impl FnOnce(
         Option<&InputQueueAttachment>,
@@ -628,16 +760,45 @@ pub(crate) fn with_confirmed_foreground<T>(
             );
         }
         super::user_input::checkpoint()?;
-        attachment = InputQueueAttachment::attach(actual);
-        if attachment.is_none() {
-            bail!("foreground_unavailable: target input queue could not be attached for delivery confirmation; no input was sent");
+        if !skip_drain_and_restore {
+            attachment = InputQueueAttachment::attach(actual);
+            if attachment.is_none() {
+                // `actual` is already confirmed as `GetForegroundWindow()` above.
+                // `AttachThreadInput` can return FALSE on UWP / elevated / Electron
+                // boundaries (or be unnecessary when `actual_tid == own_tid`); do
+                // not refuse delivery — proceed with SendInput and settle briefly.
+                tracing::debug!(
+                    target: "input",
+                    hwnd = actual.0 as usize,
+                    operation,
+                    "AttachThreadInput skipped or unavailable for verified foreground window; proceeding with SendInput"
+                );
+            }
         }
         body(attachment.as_ref(), foreground_target)
     })();
 
-    let drained = attachment
-        .as_ref()
-        .is_none_or(|attachment| attachment.wait_for_drain(Duration::from_secs(2)));
+    if skip_drain_and_restore {
+        drop(attachment);
+        if result.is_ok() {
+            sleep(Duration::from_millis(40));
+        }
+        return result.and_then(|value| {
+            super::user_input::checkpoint()?;
+            Ok(value)
+        });
+    }
+
+    let drained = if result.is_ok() {
+        if let Some(att) = attachment.as_ref() {
+            att.wait_for_drain(Duration::from_secs(2))
+        } else {
+            sleep(Duration::from_millis(30));
+            true
+        }
+    } else {
+        true
+    };
     drop(attachment);
     if !drained {
         bail!("text_delivery_stalled: target input queue did not drain; remaining input was not sent; observe before retrying");
@@ -892,6 +1053,7 @@ impl InputQueueAttachment {
             return UnitRead::Short(sent);
         }
         let deadline = Instant::now() + timeout;
+        let mut spins = 0u32;
         loop {
             let state = unsafe { GetKeyState(DRAIN_SENTINEL_VK.0 as i32) };
             if (state & 1) != before && state >= 0 {
@@ -900,7 +1062,12 @@ impl InputQueueAttachment {
             if Instant::now() >= deadline {
                 return UnitRead::Stalled;
             }
-            std::thread::yield_now();
+            if spins < 16 {
+                spins += 1;
+                std::thread::yield_now();
+            } else {
+                sleep(Duration::from_millis(1));
+            }
         }
     }
 }
@@ -931,44 +1098,211 @@ fn sentinel_key_input(up: bool) -> INPUT {
     }
 }
 
-enum TextUnit {
-    Packet(u16),
+/// Maximum atomic text items packed into one `SendInput` batch before a single
+/// drain sentinel check.
+const TEXT_BATCH_MAX_ITEMS: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextItem {
+    /// One BMP UTF-16 code unit.
+    Bmp(u16),
+    /// One UTF-16 surrogate pair `(high, low)` — always emitted atomically in a
+    /// single `SendInput` batch with no sentinel between the two halves.
+    SurrogatePair(u16, u16),
+    /// Line break (`\n`, `\r`, or `\r\n`) sent as `VK_RETURN`.
     Return,
 }
 
-/// One readable VK_PACKET, or one Return. A supplementary scalar is two Packets (high, low).
-fn text_units(text: &str) -> Vec<TextUnit> {
-    let mut units = Vec::with_capacity(text.len());
+/// Group `text` into bounded atomic batches for `SendInput`.
+///
+/// Supplementary Unicode scalars (`> U+FFFF`) stay intact as a single
+/// [`TextItem::SurrogatePair`] so no drain sentinel or batch boundary can split
+/// high and low surrogates. Line breaks flush the batch so callers re-verify
+/// foreground before sending the next line.
+fn text_batches(text: &str, max_items: usize) -> Vec<Vec<TextItem>> {
+    let max_items = max_items.max(1);
+    let mut batches: Vec<Vec<TextItem>> = Vec::new();
+    let mut current: Vec<TextItem> = Vec::new();
     let mut prev_was_cr = false;
+
     for ch in text.chars() {
         match ch {
             '\n' if prev_was_cr => {
                 prev_was_cr = false;
             }
             '\n' | '\r' => {
-                units.push(TextUnit::Return);
                 prev_was_cr = ch == '\r';
+                current.push(TextItem::Return);
+                batches.push(std::mem::take(&mut current));
             }
             _ => {
                 prev_was_cr = false;
                 let mut buf = [0u16; 2];
-                for unit in ch.encode_utf16(&mut buf) {
-                    units.push(TextUnit::Packet(*unit));
+                let item = match ch.encode_utf16(&mut buf) {
+                    [only] => TextItem::Bmp(*only),
+                    [high, low] => TextItem::SurrogatePair(*high, *low),
+                    _ => unreachable!("char::encode_utf16 always yields 1 or 2 code units"),
+                };
+                current.push(item);
+                if current.len() >= max_items {
+                    batches.push(std::mem::take(&mut current));
                 }
             }
         }
     }
-    units
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
 }
 
-/// The unit's key events followed by the drain sentinel, inserted by one SendInput.
-fn unit_events(unit: &TextUnit) -> [INPUT; 4] {
+fn batch_utf16_len(batch: &[TextItem]) -> usize {
+    batch
+        .iter()
+        .map(|item| match item {
+            TextItem::Bmp(_) | TextItem::Return => 1,
+            TextItem::SurrogatePair(_, _) => 2,
+        })
+        .sum()
+}
+
+/// Build the `INPUT` slice for a whole batch, optionally appending one trailing
+/// drain sentinel pair. Surrogate pairs are emitted back-to-back with no
+/// intervening sentinel.
+fn batch_events(batch: &[TextItem], with_sentinel: bool) -> Vec<INPUT> {
     use windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
-    let (d, u) = match unit {
-        TextUnit::Packet(c) => (unicode_key_input(*c, false), unicode_key_input(*c, true)),
-        TextUnit::Return => (key_input(VK_RETURN, false), key_input(VK_RETURN, true)),
-    };
-    [d, u, sentinel_key_input(false), sentinel_key_input(true)]
+    let mut events = Vec::with_capacity(batch.len() * 4 + if with_sentinel { 2 } else { 0 });
+    for item in batch {
+        match *item {
+            TextItem::Bmp(c) => {
+                events.push(unicode_key_input(c, false));
+                events.push(unicode_key_input(c, true));
+            }
+            TextItem::SurrogatePair(hi, lo) => {
+                events.push(unicode_key_input(hi, false));
+                events.push(unicode_key_input(hi, true));
+                events.push(unicode_key_input(lo, false));
+                events.push(unicode_key_input(lo, true));
+            }
+            TextItem::Return => {
+                events.push(key_input(VK_RETURN, false));
+                events.push(key_input(VK_RETURN, true));
+            }
+        }
+    }
+    if with_sentinel {
+        events.push(sentinel_key_input(false));
+        events.push(sentinel_key_input(true));
+    }
+    events
+}
+
+/// Key-up release events for a partially inserted batch so no key stays stuck.
+fn batch_release_events(batch: &[TextItem], with_sentinel: bool) -> Vec<INPUT> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
+    let mut releases = Vec::with_capacity(batch.len() * 2 + if with_sentinel { 1 } else { 0 });
+    for item in batch {
+        match *item {
+            TextItem::Bmp(c) => releases.push(unicode_key_input(c, true)),
+            TextItem::SurrogatePair(hi, lo) => {
+                releases.push(unicode_key_input(hi, true));
+                releases.push(unicode_key_input(lo, true));
+            }
+            TextItem::Return => releases.push(key_input(VK_RETURN, true)),
+        }
+    }
+    if with_sentinel {
+        releases.push(sentinel_key_input(true));
+    }
+    releases
+}
+
+#[cfg(test)]
+mod text_batch_tests {
+    use super::*;
+
+    #[test]
+    fn surrogate_pairs_stay_atomic_without_interleaved_sentinel() {
+        let batches = text_batches("a😀b", TEXT_BATCH_MAX_ITEMS);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            batches[0],
+            vec![
+                TextItem::Bmp('a' as u16),
+                TextItem::SurrogatePair(0xD83D, 0xDE00),
+                TextItem::Bmp('b' as u16),
+            ]
+        );
+        let events = batch_events(&batches[0], true);
+        // a(2) + 😀(4) + b(2) + sentinel(2) = 10 events.
+        assert_eq!(events.len(), 10);
+        // Verify high and low surrogate appear consecutively with no sentinel between them.
+        unsafe {
+            assert_eq!(events[2].Anonymous.ki.wScan, 0xD83D);
+            assert_eq!(events[3].Anonymous.ki.wScan, 0xD83D);
+            assert_eq!(events[4].Anonymous.ki.wScan, 0xDE00);
+            assert_eq!(events[5].Anonymous.ki.wScan, 0xDE00);
+            // Only the final two events are the drain sentinel.
+            assert_eq!(events[8].Anonymous.ki.wVk, DRAIN_SENTINEL_VK);
+            assert_eq!(events[9].Anonymous.ki.wVk, DRAIN_SENTINEL_VK);
+            for event in &events[..8] {
+                assert_ne!(event.Anonymous.ki.wVk, DRAIN_SENTINEL_VK);
+            }
+        }
+
+        let no_sentinel = batch_events(&batches[0], false);
+        assert_eq!(no_sentinel.len(), 8);
+    }
+
+    #[test]
+    fn chunks_bmp_text_into_bounded_batches_and_flushes_newlines() {
+        let long = "abcdefghijklmnopqrstuvwxyz";
+        let batches = text_batches(long, 16);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].len(), 16);
+        assert_eq!(batches[1].len(), 10);
+
+        let multiline = text_batches("hi\r\nthere\n", 16);
+        assert_eq!(multiline.len(), 2);
+        assert_eq!(
+            multiline[0],
+            vec![
+                TextItem::Bmp('h' as u16),
+                TextItem::Bmp('i' as u16),
+                TextItem::Return,
+            ]
+        );
+        assert_eq!(
+            multiline[1],
+            vec![
+                TextItem::Bmp('t' as u16),
+                TextItem::Bmp('h' as u16),
+                TextItem::Bmp('e' as u16),
+                TextItem::Bmp('r' as u16),
+                TextItem::Bmp('e' as u16),
+                TextItem::Return,
+            ]
+        );
+    }
+
+    #[test]
+    fn identifies_window_switching_chords_that_must_skip_old_thread_drain() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_TAB,
+        };
+        assert!(is_window_switching_chord(VK_TAB, &[VK_MENU]));
+        assert!(is_window_switching_chord(VK_TAB, &[VK_MENU, VK_SHIFT]));
+        assert!(is_window_switching_chord(VK_ESCAPE, &[VK_MENU]));
+        assert!(is_window_switching_chord(VK_ESCAPE, &[VK_CONTROL]));
+        assert!(is_window_switching_chord(VIRTUAL_KEY(b'R' as u16), &[VK_LWIN]));
+        assert!(is_window_switching_chord(VIRTUAL_KEY(b'D' as u16), &[VK_RWIN]));
+        assert!(is_window_switching_chord(VK_LWIN, &[]));
+        assert!(is_window_switching_chord(VK_RWIN, &[]));
+        assert!(!is_window_switching_chord(VIRTUAL_KEY(b'C' as u16), &[VK_CONTROL]));
+        assert!(!is_window_switching_chord(VIRTUAL_KEY(b'V' as u16), &[VK_CONTROL]));
+        assert!(!is_window_switching_chord(VK_TAB, &[VK_CONTROL]));
+        assert!(!is_window_switching_chord(VK_ESCAPE, &[]));
+    }
 }
 
 pub struct DesktopKeyboard;

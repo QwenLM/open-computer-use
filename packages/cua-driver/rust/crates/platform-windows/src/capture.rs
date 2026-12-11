@@ -37,6 +37,27 @@ use windows::Win32::Graphics::Gdi::{GetWindowDC, ReleaseDC};
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2u32);
 
+/// 1-pixel inset applied inside `DWMWA_EXTENDED_FRAME_BOUNDS` across all window
+/// capture paths (PrintWindow, WGC, and desktop-region BitBlt) so captured
+/// bitmaps exclude Win11 rounded-corner edge hairlines and stay aligned with
+/// `bitmap_to_screen`.
+pub(crate) const DWM_CROP_INSET_PX: i32 = 1;
+
+pub(crate) unsafe fn dwm_extended_frame_bounds(
+    hwnd: HWND,
+) -> Option<windows::Win32::Foundation::RECT> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+    let mut r = RECT::default();
+    let hr = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        &mut r as *mut _ as *mut _,
+        std::mem::size_of::<RECT>() as u32,
+    );
+    hr.ok().map(|_| r)
+}
+
 /// After GetDIBits we have BGRA bytes from PrintWindow. If essentially every
 /// pixel is fully-transparent black or fully-opaque black, treat the capture
 /// as "PrintWindow didn't render this surface" and let the caller fall back
@@ -131,23 +152,38 @@ unsafe fn target_is_obscured(target: HWND) -> bool {
 /// by `hwnd`'s on-screen bounds. Works for UWP / WinUI3 / DirectComposition
 /// surfaces that PrintWindow can't reach, as long as the window is on-screen
 /// (the daemon's typical case — see module docs).
+///
+/// Aligns with `DWMWA_EXTENDED_FRAME_BOUNDS` + [`DWM_CROP_INSET_PX`] (matching
+/// `bitmap_to_screen` and the PrintWindow/WGC paths) so invisible DWM shadow
+/// borders do not introduce a ~7 px coordinate offset.
 unsafe fn screenshot_via_screen_region(hwnd: HWND) -> Result<(Vec<u8>, i32, i32)> {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
-    let mut rect = RECT::default();
-    GetWindowRect(hwnd, &mut rect)?;
-
-    // Under Per-Monitor V2 DPI awareness, GetWindowRect already returns
-    // PHYSICAL pixels (coordinate virtualization only applies to
-    // DPI-unaware/system-aware processes), and BitBlt operates in physical
-    // pixels too — use the rect as-is. Scaling by DPI/96 here would shift
-    // and oversize the captured screen region (issue #1879).
-    let physical_left = rect.left;
-    let physical_top = rect.top;
-
-    let w = rect.right - rect.left;
-    let h = rect.bottom - rect.top;
+    // Under Per-Monitor V2 DPI awareness, both DWMWA_EXTENDED_FRAME_BOUNDS and
+    // GetWindowRect already return PHYSICAL pixels — the same unit BitBlt
+    // operates in. Prefer DWM extended frame bounds + inset to match
+    // `bitmap_to_screen`, falling back to GetWindowRect when DWM is unavailable.
+    let (physical_left, physical_top, w, h) = if let Some(dwm) = dwm_extended_frame_bounds(hwnd) {
+        let crop_w = (dwm.right - dwm.left) - 2 * DWM_CROP_INSET_PX;
+        let crop_h = (dwm.bottom - dwm.top) - 2 * DWM_CROP_INSET_PX;
+        if crop_w > 0 && crop_h > 0 {
+            (
+                dwm.left + DWM_CROP_INSET_PX,
+                dwm.top + DWM_CROP_INSET_PX,
+                crop_w,
+                crop_h,
+            )
+        } else {
+            let mut rect = RECT::default();
+            GetWindowRect(hwnd, &mut rect)?;
+            (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top)
+        }
+    } else {
+        let mut rect = RECT::default();
+        GetWindowRect(hwnd, &mut rect)?;
+        (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top)
+    };
     if w <= 0 || h <= 0 {
         bail!("screen-region fallback: window has zero/negative bounds: {w}x{h}");
     }
@@ -420,17 +456,7 @@ unsafe fn screenshot_window_bytes_with_occlusion_unsafe(hwnd: u64) -> Result<(Ve
     // Best-effort: if the DWM call fails (e.g. very old Windows, hooked
     // by some shell extension), we keep the full-window bitmap as-is —
     // user sees a small dark border but no clipping.
-    let dwm_rect: Option<RECT> = {
-        use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
-        let mut r = RECT::default();
-        let hr = DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            &mut r as *mut _ as *mut _,
-            std::mem::size_of::<RECT>() as u32,
-        );
-        hr.ok().map(|_| r)
-    };
+    let dwm_rect: Option<RECT> = dwm_extended_frame_bounds(hwnd);
 
     let mut bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -480,12 +506,11 @@ unsafe fn screenshot_window_bytes_with_occlusion_unsafe(hwnd: u64) -> Result<(Ve
     // captured bitmap. A 1-px inset on each side removes the hairline
     // without losing actual UI content — anything that close to the
     // edge is window-frame chrome, not content.
-    const DWM_CROP_INSET_PX: i32 = 1;
     let (pixels, w, h) = if let Some(dwm) = dwm_rect {
-        let off_x = (dwm.left - win_rect.left) as i32 + DWM_CROP_INSET_PX;
-        let off_y = (dwm.top - win_rect.top) as i32 + DWM_CROP_INSET_PX;
-        let crop_w = (dwm.right - dwm.left) as i32 - 2 * DWM_CROP_INSET_PX;
-        let crop_h = (dwm.bottom - dwm.top) as i32 - 2 * DWM_CROP_INSET_PX;
+        let off_x = (dwm.left - win_rect.left) + DWM_CROP_INSET_PX;
+        let off_y = (dwm.top - win_rect.top) + DWM_CROP_INSET_PX;
+        let crop_w = (dwm.right - dwm.left) - 2 * DWM_CROP_INSET_PX;
+        let crop_h = (dwm.bottom - dwm.top) - 2 * DWM_CROP_INSET_PX;
         if off_x >= 0
             && off_y >= 0
             && crop_w > 0

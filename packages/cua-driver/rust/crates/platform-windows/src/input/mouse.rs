@@ -463,66 +463,102 @@ pub fn send_click_synthesized_active_mods(
     button: &str,
     modifiers: &[&str],
 ) -> Result<()> {
+    if let Some(msg) = crate::input::send_input_blocked_by_uipi(target) {
+        bail!(msg);
+    }
     super::keyboard::with_confirmed_foreground(
         HWND(target as *mut _),
         "click delivery",
         || Ok(()),
-        |_, owner| {
-            let (downs, ups) = super::keyboard::modifier_hold_inputs(modifiers);
-            super::user_input::checkpoint()?;
-            unsafe {
-                if !downs.is_empty()
-                    && SendInput(&downs, std::mem::size_of::<INPUT>() as i32) as usize
-                        != downs.len()
-                {
-                    let _ = SendInput(&ups, std::mem::size_of::<INPUT>() as i32);
-                    bail!("SendInput inserted partial modifiers; observe before retrying");
-                }
-            }
-            let result = (|| {
-                for index in 0..count.max(1) {
-                    super::user_input::checkpoint()?;
-                    if !crate::win32::foreground_matches_target_or_owned_window(owner, unsafe {
-                        GetForegroundWindow().0 as u64
-                    }) {
-                        bail!("foreground_lost: target changed; remaining clicks were not sent");
-                    }
-                    let (down, up) = match button {
-                        "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-                        "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
-                        _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-                    };
-                    move_cursor_desktop(sx, sy)?;
-                    let events = [down, up].map(|flag| INPUT {
-                        r#type: INPUT_MOUSE,
-                        Anonymous: INPUT_0 {
-                            mi: MOUSEINPUT {
-                                dwFlags: flag,
-                                ..Default::default()
-                            },
-                        },
-                    });
-                    let sent = unsafe { SendInput(&events, std::mem::size_of::<INPUT>() as i32) };
-                    if sent != 2 {
-                        unsafe {
-                            let _ = SendInput(&events[1..], std::mem::size_of::<INPUT>() as i32);
-                        }
-                        bail!("SendInput inserted partial click; observe before retrying");
-                    }
-                    if index + 1 < count {
-                        sleep(Duration::from_millis(80));
-                    }
-                }
-                Ok(())
-            })();
-            unsafe {
-                if !ups.is_empty() {
-                    let _ = SendInput(&ups, std::mem::size_of::<INPUT>() as i32);
-                }
-            }
-            result
-        },
+        |_, owner| send_click_synthesized_with_owner(owner, sx, sy, count, button, modifiers),
     )
+}
+
+/// SendInput click when the caller ALREADY holds `FOREGROUND_TRANSACTION` and
+/// has confirmed `target` is foreground (for example, from inside the `focus`
+/// callback passed to `with_confirmed_foreground`). Avoids self-deadlocking on
+/// the non-reentrant foreground transaction mutex.
+pub fn send_click_synthesized_already_foreground(
+    target: u64,
+    sx: i32,
+    sy: i32,
+    count: usize,
+    button: &str,
+    modifiers: &[&str],
+) -> Result<()> {
+    let hwnd = HWND(target as *mut _);
+    if hwnd.0.is_null() {
+        bail!("invalid target hwnd");
+    }
+    if let Some(msg) = crate::input::send_input_blocked_by_uipi(target) {
+        bail!(msg);
+    }
+    let owner = crate::win32::capture_foreground_target(target).ok_or_else(|| {
+        anyhow::anyhow!("foreground_unavailable: target disappeared; no input was sent")
+    })?;
+    send_click_synthesized_with_owner(owner, sx, sy, count, button, modifiers)
+}
+
+fn send_click_synthesized_with_owner(
+    owner: crate::win32::windows::ForegroundTarget,
+    sx: i32,
+    sy: i32,
+    count: usize,
+    button: &str,
+    modifiers: &[&str],
+) -> Result<()> {
+    let (downs, ups) = super::keyboard::modifier_hold_inputs(modifiers);
+    super::user_input::checkpoint()?;
+    unsafe {
+        if !downs.is_empty()
+            && SendInput(&downs, std::mem::size_of::<INPUT>() as i32) as usize != downs.len()
+        {
+            let _ = SendInput(&ups, std::mem::size_of::<INPUT>() as i32);
+            bail!("SendInput inserted partial modifiers; observe before retrying");
+        }
+    }
+    let result = (|| {
+        for index in 0..count.max(1) {
+            super::user_input::checkpoint()?;
+            if !crate::win32::foreground_matches_target_or_owned_window(owner, unsafe {
+                GetForegroundWindow().0 as u64
+            }) {
+                bail!("foreground_lost: target changed; remaining clicks were not sent");
+            }
+            let (down, up) = match button {
+                "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+                "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+                _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+            };
+            move_cursor_desktop(sx, sy)?;
+            let events = [down, up].map(|flag| INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dwFlags: flag,
+                        ..Default::default()
+                    },
+                },
+            });
+            let sent = unsafe { SendInput(&events, std::mem::size_of::<INPUT>() as i32) };
+            if sent != 2 {
+                unsafe {
+                    let _ = SendInput(&events[1..], std::mem::size_of::<INPUT>() as i32);
+                }
+                bail!("SendInput inserted partial click; observe before retrying");
+            }
+            if index + 1 < count {
+                sleep(Duration::from_millis(80));
+            }
+        }
+        Ok(())
+    })();
+    unsafe {
+        if !ups.is_empty() {
+            let _ = SendInput(&ups, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+    result
 }
 
 fn send_click_synthesized_mods_impl(

@@ -13,12 +13,12 @@
 //!   `get_window_state` still returns the UIA tree for a minimized target
 //!   (the screenshot is reported unavailable). We surface this as an
 //!   error with the recommended fallback.
-//! - First call per process pays ~50ms for D3D11 device creation +
-//!   COM activation factory lookup. Subsequent calls don't cache the
-//!   device — could be optimized later, but a single-shot screenshot
-//!   tool isn't the place to fight that.
+//! - The D3D11 device + WinRT `IDirect3DDevice` wrapper are cached across
+//!   captures (and invalidated automatically on device-removed / TDR) to avoid
+//!   paying ~50 ms of device creation per screenshot.
 
 use anyhow::{bail, Context, Result};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use windows::{
@@ -28,9 +28,9 @@ use windows::{
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
     },
     Win32::{
-        Foundation::HWND,
+        Foundation::{HWND, RECT},
         Graphics::{
-            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0},
+            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0},
             Direct3D11::{
                 D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
                 D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
@@ -42,9 +42,145 @@ use windows::{
             Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
             Graphics::Capture::IGraphicsCaptureItemInterop,
         },
-        UI::WindowsAndMessaging::IsIconic,
+        UI::WindowsAndMessaging::{GetWindowRect, IsIconic},
     },
 };
+
+struct CachedD3d {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    direct3d_device: IDirect3DDevice,
+}
+
+// SAFETY: `CachedD3d` is only accessed while holding `WGC_D3D`, which
+// serializes all immediate `ID3D11DeviceContext` calls. `ID3D11Device` and
+// WinRT `IDirect3DDevice` are free-threaded.
+unsafe impl Send for CachedD3d {}
+
+static WGC_D3D: Mutex<Option<CachedD3d>> = Mutex::new(None);
+
+unsafe fn create_d3d_bundle() -> Result<CachedD3d> {
+    let mut d3d_device: Option<ID3D11Device> = None;
+    let mut d3d_context: Option<ID3D11DeviceContext> = None;
+    let mut create = |driver_type| {
+        D3D11CreateDevice(
+            None,
+            driver_type,
+            windows::Win32::Foundation::HMODULE(std::ptr::null_mut()),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&[D3D_FEATURE_LEVEL_11_0]),
+            D3D11_SDK_VERSION,
+            Some(&mut d3d_device),
+            None,
+            Some(&mut d3d_context),
+        )
+    };
+    if create(D3D_DRIVER_TYPE_HARDWARE).is_err() {
+        create(D3D_DRIVER_TYPE_WARP)
+            .context("D3D11CreateDevice failed (hardware and WARP feature-level 11.0 + BGRA)")?;
+    }
+    let device = d3d_device.context("D3D11CreateDevice returned a None device")?;
+    let context = d3d_context.context("D3D11CreateDevice returned a None context")?;
+    let dxgi_device: IDXGIDevice = device
+        .cast()
+        .context("ID3D11Device → IDXGIDevice cast")?;
+    let inspectable = CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)
+        .context("CreateDirect3D11DeviceFromDXGIDevice failed")?;
+    let direct3d_device: IDirect3DDevice = inspectable
+        .cast()
+        .context("CreateDirect3D11DeviceFromDXGIDevice → IDirect3DDevice cast")?;
+    Ok(CachedD3d {
+        device,
+        context,
+        direct3d_device,
+    })
+}
+
+unsafe fn get_or_init_d3d() -> Result<(ID3D11Device, IDirect3DDevice)> {
+    let mut guard = WGC_D3D.lock().unwrap_or_else(|e| e.into_inner());
+    let healthy = guard
+        .as_ref()
+        .is_some_and(|cached| cached.device.GetDeviceRemovedReason().is_ok());
+    if !healthy {
+        *guard = Some(create_d3d_bundle()?);
+    }
+    let cached = guard.as_ref().expect("just initialized");
+    Ok((cached.device.clone(), cached.direct3d_device.clone()))
+}
+
+/// Compute `(off_x, off_y, crop_w, crop_h)` inside a WGC texture of size
+/// `raw_w × raw_h` so the output aligns with `DWMWA_EXTENDED_FRAME_BOUNDS` +
+/// `inset` (matching `bitmap_to_screen` and the PrintWindow / screen-region
+/// capture paths).
+///
+/// WGC frames for top-level HWNDs normally include the invisible DWM drop-shadow
+/// border (`GetWindowRect` dimensions), though some DWM configurations size the
+/// frame to `DWMWA_EXTENDED_FRAME_BOUNDS` directly. Both layouts are handled so
+/// pixel `(0, 0)` always maps to `(dwm.left + inset, dwm.top + inset)`.
+fn compute_wgc_dwm_crop(
+    raw_w: i32,
+    raw_h: i32,
+    win_rect: Option<RECT>,
+    dwm_rect: Option<RECT>,
+    inset: i32,
+) -> (usize, usize, usize, usize) {
+    if raw_w <= 0 || raw_h <= 0 {
+        return (0, 0, 0, 0);
+    }
+    let fallback = (0usize, 0usize, raw_w as usize, raw_h as usize);
+    let Some(dwm) = dwm_rect else {
+        return fallback;
+    };
+    let dwm_w = dwm.right - dwm.left;
+    let dwm_h = dwm.bottom - dwm.top;
+    let crop_w = dwm_w - 2 * inset;
+    let crop_h = dwm_h - 2 * inset;
+    if crop_w <= 0 || crop_h <= 0 {
+        return fallback;
+    }
+
+    // Case A: WGC frame includes the GetWindowRect shadow border (the common
+    // Win10/11 case). Apply the exact (dwm - win_rect) offset + inset.
+    if let Some(win) = win_rect {
+        let win_w = win.right - win.left;
+        let win_h = win.bottom - win.top;
+        if raw_w == win_w && raw_h == win_h {
+            let off_x = (dwm.left - win.left) + inset;
+            let off_y = (dwm.top - win.top) + inset;
+            if off_x >= 0
+                && off_y >= 0
+                && off_x + crop_w <= raw_w
+                && off_y + crop_h <= raw_h
+            {
+                return (off_x as usize, off_y as usize, crop_w as usize, crop_h as usize);
+            }
+        }
+    }
+
+    // Case B: WGC frame is already sized to DWMWA_EXTENDED_FRAME_BOUNDS.
+    // Apply only the 1-px inset so pixel (0, 0) stays aligned with
+    // `bitmap_to_screen`.
+    if raw_w == dwm_w && raw_h == dwm_h && inset >= 0 && 2 * inset < raw_w && 2 * inset < raw_h {
+        return (inset as usize, inset as usize, crop_w as usize, crop_h as usize);
+    }
+
+    // Case C: minor rounding difference between GetWindowRect and WGC texture
+    // size while still larger than the DWM rect — use the (dwm - win_rect)
+    // origin if it fits cleanly inside the texture.
+    if let Some(win) = win_rect {
+        let off_x = (dwm.left - win.left) + inset;
+        let off_y = (dwm.top - win.top) + inset;
+        if off_x >= 0
+            && off_y >= 0
+            && off_x + crop_w <= raw_w
+            && off_y + crop_h <= raw_h
+        {
+            return (off_x as usize, off_y as usize, crop_w as usize, crop_h as usize);
+        }
+    }
+
+    fallback
+}
 
 /// Capture a window via WGC, returning BGRA pixels + (width, height).
 /// Caller is responsible for encoding to PNG (or whatever format) via
@@ -64,36 +200,10 @@ unsafe fn wgc_capture_impl(hwnd: HWND) -> Result<(Vec<u8>, u32, u32)> {
         );
     }
 
-    // 1. D3D11 device — feature level 11.0 + BGRA support (required by WGC).
-    let mut d3d_device: Option<ID3D11Device> = None;
-    let mut d3d_context: Option<ID3D11DeviceContext> = None;
-    D3D11CreateDevice(
-        None,
-        D3D_DRIVER_TYPE_HARDWARE,
-        windows::Win32::Foundation::HMODULE(std::ptr::null_mut()),
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-        Some(&[D3D_FEATURE_LEVEL_11_0]),
-        D3D11_SDK_VERSION,
-        Some(&mut d3d_device),
-        None,
-        Some(&mut d3d_context),
-    )
-    .context("D3D11CreateDevice failed (hardware feature-level 11.0 + BGRA)")?;
-    let d3d_device = d3d_device.context("D3D11CreateDevice returned a None device")?;
-    let d3d_context = d3d_context.context("D3D11CreateDevice returned a None context")?;
+    // 1. Obtain (or lazily create) the cached D3D11 + WinRT device bundle.
+    let (d3d_device, direct3d_device) = get_or_init_d3d()?;
 
-    // 2. DXGI device interface for the D3D11 device, then the WinRT
-    //    IDirect3DDevice wrapper that GraphicsCaptureFramePool needs.
-    let dxgi_device: IDXGIDevice = d3d_device
-        .cast()
-        .context("ID3D11Device → IDXGIDevice cast")?;
-    let inspectable = CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)
-        .context("CreateDirect3D11DeviceFromDXGIDevice failed")?;
-    let direct3d_device: IDirect3DDevice = inspectable
-        .cast()
-        .context("CreateDirect3D11DeviceFromDXGIDevice → IDirect3DDevice cast")?;
-
-    // 3. GraphicsCaptureItem for our target HWND.
+    // 2. GraphicsCaptureItem for our target HWND.
     let interop_factory: IGraphicsCaptureItemInterop =
         windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
             .context("IGraphicsCaptureItemInterop activation factory")?;
@@ -111,19 +221,11 @@ unsafe fn wgc_capture_impl(hwnd: HWND) -> Result<(Vec<u8>, u32, u32)> {
         );
     }
 
-    // 4. Frame pool + capture session.
+    // 3. Frame pool + capture session.
     //    `CreateFreeThreaded` (not `Create`) — `Create` requires the
     //    calling thread to have a CoreDispatcher/event loop running
     //    for FrameArrived to fire, which we don't have inside a
-    //    daemon's spawn_blocking thread. `CreateFreeThreaded`
-    //    dispatches FrameArrived on a system thread-pool thread, which
-    //    is exactly what our mpsc channel handler expects. Without
-    //    this, FrameArrived silently never fires and our 1500 ms wait
-    //    always times out.
-    //
-    //    Frame count 2 — WGC docs recommend ≥2 to avoid GPU stalls
-    //    while the consumer reads the previous frame. We only consume
-    //    one but the GPU side is happier with breathing room.
+    //    daemon's spawn_blocking thread.
     let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
         &direct3d_device,
         DirectXPixelFormat::B8G8R8A8UIntNormalized,
@@ -135,23 +237,13 @@ unsafe fn wgc_capture_impl(hwnd: HWND) -> Result<(Vec<u8>, u32, u32)> {
         .CreateCaptureSession(&item)
         .context("Direct3D11CaptureFramePool::CreateCaptureSession")?;
 
-    // 5. Hide the WGC capture indicator (yellow border) if the build
+    // 4. Hide the WGC capture indicator (yellow border) if the build
     //    supports it. Available since Win11 (IsBorderRequired property).
-    //    Best-effort — older Win10 won't have the setter; ignore failure.
     let _ = session.SetIsBorderRequired(false);
     let _ = session.SetIsCursorCaptureEnabled(false);
 
-    // 6. Start capture, then poll TryGetNextFrame until a frame is
-    //    available or we time out. We tried FrameArrived events first
-    //    (both `Create` and `CreateFreeThreaded` pool variants) but
-    //    the event never fired in our daemon's thread environment —
-    //    likely an STA/COM-apartment mismatch we couldn't isolate.
-    //    Polling is what windows-capture and OBS-style consumers do
-    //    for single-shot capture anyway: WGC drops frames in the pool
-    //    as DWM composes them, and TryGetNextFrame returns Ok(None) /
-    //    NULL until one's available. 50 ms polling interval keeps the
-    //    "frame finally arrived" detection latency low without burning
-    //    CPU on a tight spin.
+    // 5. Start capture, then poll TryGetNextFrame until a frame arrives or we
+    //    time out.
     session
         .StartCapture()
         .context("GraphicsCaptureSession::StartCapture")?;
@@ -165,8 +257,6 @@ unsafe fn wgc_capture_impl(hwnd: HWND) -> Result<(Vec<u8>, u32, u32)> {
                 break;
             }
             Err(_) => {
-                // TryGetNextFrame returns an error when no frame is
-                // available yet. Wait briefly, retry.
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
@@ -179,8 +269,7 @@ unsafe fn wgc_capture_impl(hwnd: HWND) -> Result<(Vec<u8>, u32, u32)> {
         )
     })?;
 
-    // 8. Pull the underlying ID3D11Texture2D out of the WinRT frame
-    //    surface via the IDirect3DDxgiInterfaceAccess shim.
+    // 6. Pull the underlying ID3D11Texture2D out of the WinRT frame surface.
     let surface = frame.Surface().context("frame.Surface")?;
     let access: IDirect3DDxgiInterfaceAccess = surface
         .cast()
@@ -189,7 +278,7 @@ unsafe fn wgc_capture_impl(hwnd: HWND) -> Result<(Vec<u8>, u32, u32)> {
         .GetInterface()
         .context("IDirect3DDxgiInterfaceAccess::GetInterface(ID3D11Texture2D)")?;
 
-    // 9. Create a staging texture we can map for CPU read, copy frame in.
+    // 7. Create a staging texture we can map for CPU read.
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     frame_texture.GetDesc(&mut desc);
     desc.Usage = D3D11_USAGE_STAGING;
@@ -201,33 +290,110 @@ unsafe fn wgc_capture_impl(hwnd: HWND) -> Result<(Vec<u8>, u32, u32)> {
         .CreateTexture2D(&desc, None, Some(&mut staging))
         .context("CreateTexture2D(staging)")?;
     let staging = staging.context("CreateTexture2D returned a None texture")?;
-    d3d_context.CopyResource(&staging, &frame_texture);
 
-    // 10. Map the staging texture, copy BGRA out row-by-row (RowPitch may
-    //     be padded — can't just copy `Width * 4 * Height` straight).
-    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-    d3d_context
-        .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-        .context("ID3D11DeviceContext::Map")?;
-    let width = desc.Width as usize;
-    let height = desc.Height as usize;
-    let stride = mapped.RowPitch as usize;
-    let mut bgra = vec![0u8; width * height * 4];
-    let src_base = mapped.pData as *const u8;
-    for row in 0..height {
-        std::ptr::copy_nonoverlapping(
-            src_base.add(row * stride),
-            bgra.as_mut_ptr().add(row * width * 4),
-            width * 4,
-        );
-    }
-    d3d_context.Unmap(&staging, 0);
+    // 8. Query window & DWM extended frame bounds so we crop out the invisible
+    //    DWM drop-shadow margin (aligning with `bitmap_to_screen`).
+    let mut wr = RECT::default();
+    let win_rect = GetWindowRect(hwnd, &mut wr).ok().map(|_| wr);
+    let dwm_rect = crate::capture::dwm_extended_frame_bounds(hwnd);
+    let (off_x, off_y, out_w, out_h) = compute_wgc_dwm_crop(
+        desc.Width as i32,
+        desc.Height as i32,
+        win_rect,
+        dwm_rect,
+        crate::capture::DWM_CROP_INSET_PX,
+    );
 
-    // 11. Cleanup: close the session and pool explicitly. RAII would
-    //     handle this but being explicit makes the lifetimes easier to
-    //     audit. (No FrameArrived to unhook — we polled instead.)
+    // 9. Serialize immediate-context CopyResource + Map + row-copy under the
+    //    device mutex. Invalidate the cached device if Map fails (e.g. TDR).
+    let bgra = {
+        let mut guard = WGC_D3D.lock().unwrap_or_else(|e| e.into_inner());
+        let d3d_context = guard
+            .as_ref()
+            .context("cached D3D11 context vanished during WGC readback")?
+            .context
+            .clone();
+        d3d_context.CopyResource(&staging, &frame_texture);
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        if let Err(err) = d3d_context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) {
+            *guard = None;
+            return Err(err).context("ID3D11DeviceContext::Map");
+        }
+        let stride = mapped.RowPitch as usize;
+        let row_bytes = out_w * 4;
+        let mut bgra = vec![0u8; row_bytes * out_h];
+        let src_base = mapped.pData as *const u8;
+        for row in 0..out_h {
+            std::ptr::copy_nonoverlapping(
+                src_base.add((off_y + row) * stride + off_x * 4),
+                bgra.as_mut_ptr().add(row * row_bytes),
+                row_bytes,
+            );
+        }
+        d3d_context.Unmap(&staging, 0);
+        bgra
+    };
+
+    // 10. Cleanup: close the session and pool explicitly.
     let _ = session.Close();
     let _ = pool.Close();
 
-    Ok((bgra, desc.Width, desc.Height))
+    Ok((bgra, out_w as u32, out_h as u32))
+}
+
+#[cfg(test)]
+mod wgc_crop_tests {
+    use super::compute_wgc_dwm_crop;
+    use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn crops_invisible_dwm_shadow_when_wgc_matches_window_rect() {
+        let win = RECT {
+            left: 100,
+            top: 100,
+            right: 914,
+            bottom: 707,
+        };
+        let dwm = RECT {
+            left: 107,
+            top: 100,
+            right: 907,
+            bottom: 700,
+        };
+        // WGC captured 814x607 (with 7px left/right/bottom shadow).
+        assert_eq!(
+            compute_wgc_dwm_crop(814, 607, Some(win), Some(dwm), 1),
+            (8, 1, 798, 598)
+        );
+    }
+
+    #[test]
+    fn applies_inset_only_when_wgc_already_matches_dwm_bounds() {
+        let win = RECT {
+            left: 100,
+            top: 100,
+            right: 914,
+            bottom: 707,
+        };
+        let dwm = RECT {
+            left: 107,
+            top: 100,
+            right: 907,
+            bottom: 700,
+        };
+        // WGC captured 800x600 (DWM frame bounds directly).
+        assert_eq!(
+            compute_wgc_dwm_crop(800, 600, Some(win), Some(dwm), 1),
+            (1, 1, 798, 598)
+        );
+    }
+
+    #[test]
+    fn keeps_full_frame_when_dwm_bounds_unavailable() {
+        assert_eq!(
+            compute_wgc_dwm_crop(800, 600, None, None, 1),
+            (0, 0, 800, 600)
+        );
+    }
 }
