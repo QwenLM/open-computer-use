@@ -79,7 +79,7 @@ importers:
   packages/cua-driver/typescript:
     dependencies:
       '@qwen-code/browser-use':
-        specifier: 0.31.0
+        specifier: 0.32.0
         version: link:../../browser-use
       '@ubjs/core':
         specifier: 0.31.0-3
@@ -104,7 +104,7 @@ importers:
         specifier: ^1.30.0
         version: 1.30.0(supports-color@7.2.0)(zod@3.25.76)
       '@qwen-code/cua-sdk':
-        specifier: 0.31.0
+        specifier: 0.32.0
         version: link:../cua-driver/typescript
       tree-sitter-wasms:
         specifier: ^0.1.13
