@@ -17,11 +17,106 @@ pub struct WindowInfo {
     pub app_name: String,
     pub title: String,
     pub is_on_screen: bool,
+    pub minimized: bool,
     pub z_index: Option<usize>,
     pub x: i32,
     pub y: i32,
     pub width: u32,
     pub height: u32,
+}
+
+const WM_STATE_ICONIC: u32 = 3;
+
+struct WindowFilterAtoms {
+    net_wm_window_type: Atom,
+    excluded_types: [Atom; 6],
+    net_wm_state: Atom,
+    state_skip_taskbar: Atom,
+    state_hidden: Atom,
+    wm_state: Atom,
+}
+
+impl WindowFilterAtoms {
+    fn intern(conn: &RustConnection) -> Self {
+        let intern = |name| get_atom(conn, name).unwrap_or(x11rb::NONE);
+        Self {
+            net_wm_window_type: intern("_NET_WM_WINDOW_TYPE"),
+            excluded_types: [
+                intern("_NET_WM_WINDOW_TYPE_DESKTOP"),
+                intern("_NET_WM_WINDOW_TYPE_DOCK"),
+                intern("_NET_WM_WINDOW_TYPE_SPLASH"),
+                intern("_NET_WM_WINDOW_TYPE_NOTIFICATION"),
+                intern("_NET_WM_WINDOW_TYPE_TOOLTIP"),
+                intern("_NET_WM_WINDOW_TYPE_DND"),
+            ],
+            net_wm_state: intern("_NET_WM_STATE"),
+            state_skip_taskbar: intern("_NET_WM_STATE_SKIP_TASKBAR"),
+            state_hidden: intern("_NET_WM_STATE_HIDDEN"),
+            wm_state: intern("WM_STATE"),
+        }
+    }
+}
+
+fn read_atom_list_property(conn: &RustConnection, window: Window, prop: Atom) -> Vec<Atom> {
+    if prop == x11rb::NONE {
+        return Vec::new();
+    }
+    conn.get_property(false, window, prop, AtomEnum::ATOM, 0, 64)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .and_then(|reply| reply.value32().map(|vals| vals.collect()))
+        .unwrap_or_default()
+}
+
+fn read_wm_state_value(conn: &RustConnection, window: Window, wm_state_atom: Atom) -> Option<u32> {
+    if wm_state_atom == x11rb::NONE {
+        return None;
+    }
+    conn.get_property(false, window, wm_state_atom, wm_state_atom, 0, 2)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .and_then(|reply| reply.value32().and_then(|mut vals| vals.next()))
+}
+
+fn is_excluded_window_metadata(
+    window_types: &[Atom],
+    wm_states: &[Atom],
+    excluded_types: &[Atom],
+    skip_taskbar: Atom,
+) -> bool {
+    window_types
+        .iter()
+        .any(|atom| *atom != x11rb::NONE && excluded_types.contains(atom))
+        || (skip_taskbar != x11rb::NONE && wm_states.contains(&skip_taskbar))
+}
+
+fn is_minimized_from_properties(
+    wm_states: &[Atom],
+    state_hidden: Atom,
+    wm_state_value: Option<u32>,
+) -> bool {
+    (state_hidden != x11rb::NONE && wm_states.contains(&state_hidden))
+        || wm_state_value == Some(WM_STATE_ICONIC)
+}
+
+/// Return the X11 XID of the currently active top-level window from the root
+/// window's `_NET_ACTIVE_WINDOW` EWMH property, or `None` when unavailable or 0.
+pub fn active_window_xid() -> Option<u32> {
+    let (conn, screen) = RustConnection::connect(None).ok()?;
+    active_window_xid_on(&conn, conn.setup().roots[screen].root)
+}
+
+fn active_window_xid_on(conn: &RustConnection, root: Window) -> Option<u32> {
+    let atom = get_atom(conn, "_NET_ACTIVE_WINDOW").ok()?;
+    let reply = conn
+        .get_property(false, root, atom, AtomEnum::WINDOW, 0, 1)
+        .ok()?
+        .reply()
+        .ok()?;
+    reply
+        .value32()
+        .and_then(|mut values| values.next())
+        .filter(|xid| *xid != 0)
 }
 
 /// List top-level windows, optionally filtered by pid.
@@ -58,14 +153,12 @@ pub(crate) fn is_minimized(xid: u64) -> bool {
     let Ok((conn, _)) = RustConnection::connect(None) else {
         return false;
     };
-    let Ok(atom) = get_atom(&conn, "WM_STATE") else {
-        return false;
-    };
-    conn.get_property(false, xid, atom, atom, 0, 2)
-        .ok()
-        .and_then(|reply| reply.reply().ok())
-        .and_then(|reply| reply.value32().and_then(|mut values| values.next()))
-        == Some(3)
+    let net_wm_state = get_atom(&conn, "_NET_WM_STATE").unwrap_or(x11rb::NONE);
+    let state_hidden = get_atom(&conn, "_NET_WM_STATE_HIDDEN").unwrap_or(x11rb::NONE);
+    let wm_state_atom = get_atom(&conn, "WM_STATE").unwrap_or(x11rb::NONE);
+    let wm_states = read_atom_list_property(&conn, xid, net_wm_state);
+    let wm_state_val = read_wm_state_value(&conn, xid, wm_state_atom);
+    is_minimized_from_properties(&wm_states, state_hidden, wm_state_val)
 }
 
 pub(crate) fn wait_for_restored_capture(xid: u64) -> Result<()> {
@@ -123,6 +216,7 @@ fn try_list_windows_inner(
 
     // Get _NET_CLIENT_LIST_STACKING (or fallback to _NET_CLIENT_LIST).
     let (windows, stacking_known) = get_window_list(&conn, root)?;
+    let filter_atoms = WindowFilterAtoms::intern(&conn);
 
     let owners = OwnerResolver::new(&conn);
     let mut result = Vec::new();
@@ -132,6 +226,17 @@ fn try_list_windows_inner(
             if pid != Some(fp) {
                 continue;
             }
+        }
+
+        let window_types = read_atom_list_property(&conn, xid, filter_atoms.net_wm_window_type);
+        let wm_states = read_atom_list_property(&conn, xid, filter_atoms.net_wm_state);
+        if is_excluded_window_metadata(
+            &window_types,
+            &wm_states,
+            &filter_atoms.excluded_types,
+            filter_atoms.state_skip_taskbar,
+        ) {
+            continue;
         }
 
         let title = get_window_title(&conn, xid).unwrap_or_default();
@@ -146,6 +251,9 @@ fn try_list_windows_inner(
             .ok()
             .and_then(|cookie| cookie.reply().ok())
             .is_some_and(|attributes| attributes.map_state == MapState::VIEWABLE);
+        let wm_state_val = read_wm_state_value(&conn, xid, filter_atoms.wm_state);
+        let minimized =
+            is_minimized_from_properties(&wm_states, filter_atoms.state_hidden, wm_state_val);
 
         let geom = conn.get_geometry(xid)?.reply().ok();
         let (x, y, w, h) = if let Some(g) = geom {
@@ -165,6 +273,7 @@ fn try_list_windows_inner(
             app_name,
             title,
             is_on_screen,
+            minimized,
             z_index: stacking_known.then(|| z_index_from_bottom_to_top(z_index)),
             x,
             y,
@@ -196,23 +305,7 @@ pub(crate) fn window_manager_name() -> Option<String> {
 
 pub fn resolve_app_window(windows: &[WindowInfo]) -> Option<u64> {
     let (conn, screen) = RustConnection::connect(None).ok()?;
-    let atom = get_atom(&conn, "_NET_ACTIVE_WINDOW").ok()?;
-    let reply = conn
-        .get_property(
-            false,
-            conn.setup().roots[screen].root,
-            atom,
-            AtomEnum::WINDOW,
-            0,
-            1,
-        )
-        .ok()?
-        .reply()
-        .ok()?;
-    let active = reply
-        .value32()
-        .and_then(|mut values| values.next())
-        .map(u64::from);
+    let active = active_window_xid_on(&conn, conn.setup().roots[screen].root).map(u64::from);
     select_app_window_with_owner(windows, active, |window| {
         let reply = conn
             .get_property(
@@ -605,6 +698,7 @@ mod tests {
             app_name: "Fixture".into(),
             title: String::new(),
             is_on_screen: true,
+            minimized: false,
             z_index,
             x: 0,
             y: 0,
@@ -675,6 +769,59 @@ mod tests {
         assert_eq!(indices, vec![0, 1, 2]);
         assert!(indices[2] > indices[0]);
     }
+
+    #[test]
+    fn window_hygiene_filters_desktop_dock_utility_types_and_skip_taskbar() {
+        let excluded = [10, 11, 12, 13, 14, 15];
+        let normal = 20;
+        let dialog = 21;
+        let skip_taskbar = 30;
+        let hidden = 31;
+
+        for &ty in &excluded {
+            assert!(is_excluded_window_metadata(
+                &[ty],
+                &[],
+                &excluded,
+                skip_taskbar
+            ));
+        }
+        assert!(is_excluded_window_metadata(
+            &[normal],
+            &[skip_taskbar],
+            &excluded,
+            skip_taskbar
+        ));
+        assert!(!is_excluded_window_metadata(
+            &[normal],
+            &[hidden],
+            &excluded,
+            skip_taskbar
+        ));
+        assert!(!is_excluded_window_metadata(
+            &[dialog],
+            &[],
+            &excluded,
+            skip_taskbar
+        ));
+        assert!(!is_excluded_window_metadata(
+            &[],
+            &[],
+            &excluded,
+            skip_taskbar
+        ));
+    }
+
+    #[test]
+    fn minimized_combines_ewmh_hidden_and_icccm_iconic_state() {
+        let hidden = 40;
+        let maximized = 41;
+        assert!(is_minimized_from_properties(&[hidden], hidden, Some(1)));
+        assert!(is_minimized_from_properties(&[], hidden, Some(3)));
+        assert!(is_minimized_from_properties(&[hidden], hidden, None));
+        assert!(!is_minimized_from_properties(&[maximized], hidden, Some(1)));
+        assert!(!is_minimized_from_properties(&[], hidden, None));
+    }
 }
 
 pub fn window_info(xid: u64) -> Option<WindowInfo> {
@@ -693,12 +840,19 @@ pub fn window_info(xid: u64) -> Option<WindowInfo> {
     let app_name = get_window_class(&conn, window)
         .map(|(instance, class)| if class.is_empty() { instance } else { class })
         .unwrap_or_default();
+    let net_wm_state = get_atom(&conn, "_NET_WM_STATE").unwrap_or(x11rb::NONE);
+    let state_hidden = get_atom(&conn, "_NET_WM_STATE_HIDDEN").unwrap_or(x11rb::NONE);
+    let wm_state_atom = get_atom(&conn, "WM_STATE").unwrap_or(x11rb::NONE);
+    let wm_states = read_atom_list_property(&conn, window, net_wm_state);
+    let wm_state_val = read_wm_state_value(&conn, window, wm_state_atom);
+    let minimized = is_minimized_from_properties(&wm_states, state_hidden, wm_state_val);
     Some(WindowInfo {
         xid,
         pid,
         app_name,
         title,
         is_on_screen: attributes.map_state == MapState::VIEWABLE,
+        minimized,
         z_index: None,
         x: i32::from(trans.dst_x),
         y: i32::from(trans.dst_y),

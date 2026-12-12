@@ -525,6 +525,138 @@ fn identity(app: &Value) -> String {
         .unwrap_or_else(|| app["name"].as_str().unwrap_or_default().to_owned())
 }
 
+fn is_linux_daemon_name(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "gnome-shell"
+            | "plasmashell"
+            | "xfce4-panel"
+            | "xfdesktop"
+            | "xfwm4"
+            | "mutter"
+            | "kwin_x11"
+            | "kwin_wayland"
+            | "ibus-daemon"
+            | "ibus-x11"
+            | "fcitx"
+            | "fcitx5"
+            | "xdg-desktop-portal"
+            | "at-spi-bus-launcher"
+            | "at-spi2-registryd"
+            | "gvfsd"
+            | "dunst"
+            | "polybar"
+            | "plank"
+            | "tint2"
+            | "nm-applet"
+            | "blueman-applet"
+            | "qwen-cua-driver"
+            | "node"
+    ) || lower_name.starts_with("gsd-")
+        || lower_name.starts_with("xdg-desktop-portal-")
+        || lower_name.starts_with("gvfsd-")
+}
+
+fn should_keep_state_app(app: &Value, titled_apps: &HashSet<String>, is_macos: bool) -> bool {
+    let id = identity(app);
+    if titled_apps.contains(&id) {
+        return true;
+    }
+    let running = app["running"] == true;
+    let bundle = app["bundle_id"].as_str().unwrap_or("");
+    if running && bundle == "com.apple.finder" {
+        return true;
+    }
+    let launch = app["launch_path"].as_str().unwrap_or("");
+    let is_sys_lib = launch.starts_with("/System/Library/") || id.starts_with("/System/Library/");
+    if is_sys_lib {
+        return false;
+    }
+    let is_sys_app =
+        launch.starts_with("/System/Applications/") || id.starts_with("/System/Applications/");
+    if !running && is_sys_app {
+        return false;
+    }
+    if running {
+        let is_cli = is_macos
+            && (launch.starts_with("/usr/")
+                || launch.starts_with("/opt/")
+                || launch.starts_with("/bin/")
+                || launch.starts_with("/sbin/")
+                || id.starts_with("/usr/")
+                || id.starts_with("/opt/")
+                || id.starts_with("/bin/")
+                || id.starts_with("/sbin/"));
+        let lower_name = app["name"].as_str().unwrap_or("").to_ascii_lowercase();
+        let lower_launch = launch.to_ascii_lowercase();
+        let win_daemon = matches!(
+            lower_name.as_str(),
+            "textinputhost"
+                | "textinputhost.exe"
+                | "shellexperiencehost"
+                | "shellexperiencehost.exe"
+                | "startmenuexperiencehost"
+                | "startmenuexperiencehost.exe"
+                | "searchhost"
+                | "searchhost.exe"
+                | "searchapp"
+                | "searchapp.exe"
+                | "lockapp"
+                | "lockapp.exe"
+                | "applicationframehost"
+                | "applicationframehost.exe"
+                | "systemsettingsbroker"
+                | "runtimebroker"
+                | "dllhost"
+                | "conhost"
+                | "ctfmon"
+                | "sihost"
+                | "dwm"
+                | "widgets"
+                | "widgetboard"
+                | "qwen-cua-driver"
+                | "qwen-cua-driver.exe"
+                | "node.exe"
+        ) || lower_launch.contains("\\windows\\systemapps\\")
+            || lower_launch.contains("\\windows\\immersivecontrolpanel\\");
+        let linux_daemon = is_linux_daemon_name(&lower_name);
+        if is_cli
+            || win_daemon
+            || linux_daemon
+            || app["name"]
+                .as_str()
+                .is_some_and(|n| matches!(n, "Cua Driver" | "node" | "WPS Office Service"))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn build_launch_app_input(app: &Value, selector: &str, is_windows: bool, is_linux: bool) -> Value {
+    let launch = app["launch_path"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| app["bundle_id"].as_str().filter(|s| !s.is_empty()))
+        .or_else(|| app["name"].as_str().filter(|s| !s.is_empty()))
+        .unwrap_or(selector);
+    if is_windows {
+        json!({"name": app["name"], "launch_path": launch})
+    } else if is_linux {
+        let name = app["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(selector);
+        let mut input = json!({"name": name, "launch_path": launch});
+        if let Some(bundle_id) = app["bundle_id"].as_str().filter(|s| !s.is_empty()) {
+            input["bundle_id"] = json!(bundle_id);
+        }
+        input
+    } else {
+        json!({"name": launch})
+    }
+}
+
 fn opaque_launch(app: &Value) -> bool {
     let launch = app["launch_path"].as_str().unwrap_or_default();
     let bundle = app["bundle_id"].as_str().unwrap_or_default();
@@ -883,81 +1015,7 @@ impl ComputerUseRuntime {
             let mut kept_app_ids = HashSet::new();
             let mut apps = raw_apps
                 .into_iter()
-                .filter(|app| {
-                    let id = identity(app);
-                    if titled_apps.contains(&id) {
-                        return true;
-                    }
-                    let running = app["running"] == true;
-                    let bundle = app["bundle_id"].as_str().unwrap_or("");
-                    if running && bundle == "com.apple.finder" {
-                        return true;
-                    }
-                    let launch = app["launch_path"].as_str().unwrap_or("");
-                    let is_sys_lib = launch.starts_with("/System/Library/")
-                        || id.starts_with("/System/Library/");
-                    if is_sys_lib {
-                        return false;
-                    }
-                    let is_sys_app = launch.starts_with("/System/Applications/")
-                        || id.starts_with("/System/Applications/");
-                    if !running && is_sys_app {
-                        return false;
-                    }
-                    if running {
-                        let is_cli = launch.starts_with("/usr/")
-                            || launch.starts_with("/opt/")
-                            || launch.starts_with("/bin/")
-                            || launch.starts_with("/sbin/")
-                            || id.starts_with("/usr/")
-                            || id.starts_with("/opt/")
-                            || id.starts_with("/bin/")
-                            || id.starts_with("/sbin/");
-                        let win_daemon = {
-                            let lower_name = app["name"].as_str().unwrap_or("").to_ascii_lowercase();
-                            let lower_launch = launch.to_ascii_lowercase();
-                            matches!(
-                                lower_name.as_str(),
-                                "textinputhost"
-                                    | "textinputhost.exe"
-                                    | "shellexperiencehost"
-                                    | "shellexperiencehost.exe"
-                                    | "startmenuexperiencehost"
-                                    | "startmenuexperiencehost.exe"
-                                    | "searchhost"
-                                    | "searchhost.exe"
-                                    | "searchapp"
-                                    | "searchapp.exe"
-                                    | "lockapp"
-                                    | "lockapp.exe"
-                                    | "applicationframehost"
-                                    | "applicationframehost.exe"
-                                    | "systemsettingsbroker"
-                                    | "runtimebroker"
-                                    | "dllhost"
-                                    | "conhost"
-                                    | "ctfmon"
-                                    | "sihost"
-                                    | "dwm"
-                                    | "widgets"
-                                    | "widgetboard"
-                                    | "qwen-cua-driver"
-                                    | "qwen-cua-driver.exe"
-                                    | "node.exe"
-                            ) || lower_launch.contains("\\windows\\systemapps\\")
-                                || lower_launch.contains("\\windows\\immersivecontrolpanel\\")
-                        };
-                        if is_cli
-                            || win_daemon
-                            || app["name"].as_str().is_some_and(|n| {
-                                matches!(n, "Cua Driver" | "node" | "WPS Office Service")
-                            })
-                        {
-                            return false;
-                        }
-                    }
-                    true
-                })
+                .filter(|app| should_keep_state_app(app, &titled_apps, cfg!(target_os = "macos")))
                 .map(|app| {
                     let id = identity(app);
                     kept_app_ids.insert(id.clone());
@@ -1095,15 +1153,12 @@ impl ComputerUseRuntime {
                 ));
             }
             authorize_app(name, &args, None, None)?;
-            let launch = app["launch_path"]
-                .as_str()
-                .or_else(|| app["bundle_id"].as_str())
-                .or_else(|| app["name"].as_str())
-                .unwrap_or(selector);
-            let mut input = json!({"name":launch});
-            if cfg!(target_os = "windows") {
-                input = json!({"name":app["name"], "launch_path":launch});
-            }
+            let input = build_launch_app_input(
+                &app,
+                selector,
+                cfg!(target_os = "windows"),
+                cfg!(target_os = "linux"),
+            );
             checked(call("launch_app", input).await, true)?;
             launched = true;
             let apps = checked(call("list_apps", json!({"running_only":true})).await, false)?;
@@ -3252,5 +3307,117 @@ mod tests {
                 .and_then(Value::as_str),
             Some("app_ambiguous")
         );
+    }
+
+    #[test]
+    fn linux_state_filter_drops_session_daemons_but_keeps_usr_and_opt_gui_apps() {
+        let titled = HashSet::new();
+        for daemon in [
+            "gnome-shell",
+            "plasmashell",
+            "xfce4-panel",
+            "xfdesktop",
+            "xfwm4",
+            "mutter",
+            "kwin_x11",
+            "kwin_wayland",
+            "ibus-daemon",
+            "ibus-x11",
+            "fcitx",
+            "fcitx5",
+            "xdg-desktop-portal",
+            "xdg-desktop-portal-gtk",
+            "at-spi-bus-launcher",
+            "at-spi2-registryd",
+            "gvfsd",
+            "gvfsd-fuse",
+            "gsd-keyboard",
+            "gsd-media-keys",
+            "dunst",
+            "polybar",
+            "plank",
+            "tint2",
+            "nm-applet",
+            "blueman-applet",
+            "qwen-cua-driver",
+            "node",
+        ] {
+            let app = json!({
+                "name": daemon,
+                "bundle_id": "",
+                "launch_path": format!("/usr/bin/{daemon}"),
+                "pid": 500,
+                "running": true
+            });
+            assert!(
+                !should_keep_state_app(&app, &titled, false),
+                "Linux daemon {daemon} without user windows should be filtered"
+            );
+        }
+
+        // Legitimate Linux GUI apps installed under /usr/bin or /opt must not
+        // be dropped by the macOS-only CLI path filter.
+        let firefox = json!({
+            "name": "Firefox",
+            "bundle_id": "firefox",
+            "launch_path": "/usr/bin/firefox",
+            "pid": 601,
+            "running": true
+        });
+        let chrome = json!({
+            "name": "Google Chrome",
+            "bundle_id": "google-chrome",
+            "launch_path": "/opt/google/chrome/chrome",
+            "pid": 602,
+            "running": true
+        });
+        assert!(should_keep_state_app(&firefox, &titled, false));
+        assert!(should_keep_state_app(&chrome, &titled, false));
+        // On macOS the /usr/ and /opt/ running CLI filter still applies.
+        assert!(!should_keep_state_app(&firefox, &titled, true));
+        assert!(!should_keep_state_app(&chrome, &titled, true));
+
+        // Even a daemon-named process is preserved if it owns a titled window.
+        let titled_daemon = json!({
+            "name": "gnome-shell",
+            "bundle_id": "",
+            "launch_path": "/usr/bin/gnome-shell",
+            "pid": 700,
+            "running": true
+        });
+        let titled_set = HashSet::from([identity(&titled_daemon)]);
+        assert!(should_keep_state_app(&titled_daemon, &titled_set, false));
+    }
+
+    #[test]
+    fn build_launch_app_input_passes_launch_path_and_bundle_id_on_linux() {
+        let app = json!({
+            "name": "Firefox",
+            "bundle_id": "org.mozilla.firefox",
+            "launch_path": "/usr/bin/firefox",
+            "running": false
+        });
+        let linux_input = build_launch_app_input(&app, "Firefox", false, true);
+        assert_eq!(linux_input["name"], "Firefox");
+        assert_eq!(linux_input["launch_path"], "/usr/bin/firefox");
+        assert_eq!(linux_input["bundle_id"], "org.mozilla.firefox");
+
+        let no_bundle = json!({
+            "name": "Text Editor",
+            "bundle_id": "",
+            "launch_path": "/usr/bin/gedit",
+            "running": false
+        });
+        let linux_no_bundle = build_launch_app_input(&no_bundle, "Text Editor", false, true);
+        assert_eq!(linux_no_bundle["name"], "Text Editor");
+        assert_eq!(linux_no_bundle["launch_path"], "/usr/bin/gedit");
+        assert!(linux_no_bundle.get("bundle_id").is_none());
+
+        let win_input = build_launch_app_input(&app, "Firefox", true, false);
+        assert_eq!(win_input["name"], "Firefox");
+        assert_eq!(win_input["launch_path"], "/usr/bin/firefox");
+
+        let mac_input = build_launch_app_input(&app, "Firefox", false, false);
+        assert_eq!(mac_input, json!({"name": "/usr/bin/firefox"}));
     }
 }

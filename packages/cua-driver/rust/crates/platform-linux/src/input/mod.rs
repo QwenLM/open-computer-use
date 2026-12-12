@@ -317,6 +317,81 @@ fn master_keyboard_device_name(master_name: &str) -> String {
     format!("{master_name} keyboard")
 }
 
+static X_ERROR_HANDLER_LOCK: Mutex<()> = Mutex::new(());
+
+/// RAII wrapper around an Xlib `Display` pointer that guarantees
+/// `XCloseDisplay` runs on every exit path, including early `?` returns.
+struct OwnedDisplay(*mut x11::xlib::Display);
+
+impl OwnedDisplay {
+    fn open() -> Result<Self> {
+        open_display().map(Self)
+    }
+
+    fn as_ptr(&self) -> *mut x11::xlib::Display {
+        self.0
+    }
+}
+
+impl Drop for OwnedDisplay {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                x11::xlib::XCloseDisplay(self.0);
+            }
+        }
+    }
+}
+
+type XlibErrorHandler = Option<
+    unsafe extern "C" fn(
+        *mut x11::xlib::Display,
+        *mut x11::xlib::XErrorEvent,
+    ) -> std::os::raw::c_int,
+>;
+
+/// RAII guard that serializes process-global `XSetErrorHandler` swaps and
+/// restores the previous handler on drop (draining async errors via `XSync`
+/// first when a display is provided).
+struct IgnoreXErrorsGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    previous: XlibErrorHandler,
+    sync_display: *mut x11::xlib::Display,
+}
+
+impl IgnoreXErrorsGuard {
+    fn install() -> Self {
+        Self::install_inner(ptr::null_mut())
+    }
+
+    fn install_with_sync(display: *mut x11::xlib::Display) -> Self {
+        Self::install_inner(display)
+    }
+
+    fn install_inner(sync_display: *mut x11::xlib::Display) -> Self {
+        let lock = X_ERROR_HANDLER_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
+        Self {
+            _lock: lock,
+            previous,
+            sync_display,
+        }
+    }
+}
+
+impl Drop for IgnoreXErrorsGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.sync_display.is_null() {
+                x11::xlib::XSync(self.sync_display, 0);
+            }
+            x11::xlib::XSetErrorHandler(self.previous);
+        }
+    }
+}
+
 fn open_display() -> Result<*mut x11::xlib::Display> {
     match XLIB_THREADS_READY.get_or_init(|| {
         let rc = unsafe { x11::xlib::XInitThreads() };
@@ -424,10 +499,8 @@ fn is_xtigervnc_process_running() -> bool {
 }
 
 pub fn check_parallel_pointer_support() -> Result<()> {
-    let display = open_display()?;
-    let result = supports_parallel_pointer_injection(display);
-    unsafe { x11::xlib::XCloseDisplay(display) };
-    result
+    let display = OwnedDisplay::open()?;
+    supports_parallel_pointer_injection(display.as_ptr())
 }
 
 /// The file name of the X server binary backing `DISPLAY`, read from the PID in
@@ -575,17 +648,15 @@ pub fn real_pointer_input_available() -> bool {
     if !uinput_accessible() {
         return false;
     }
-    let Ok(display) = open_display() else {
+    let Ok(display) = OwnedDisplay::open() else {
         return false;
     };
-    let supported = real_pointer_capabilities_available(
-        supports_parallel_pointer_injection(display).is_ok(),
+    real_pointer_capabilities_available(
+        supports_parallel_pointer_injection(display.as_ptr()).is_ok(),
         is_xvfb_process_running(),
         true,
         false,
-    );
-    unsafe { x11::xlib::XCloseDisplay(display) };
-    supported
+    )
 }
 
 fn ensure_master_pointer(cursor_id: &str) -> Result<MasterPointerIds> {
@@ -606,12 +677,11 @@ fn ensure_master_pointer_for_session(
         return Ok(ids);
     }
 
-    let display = open_display()?;
+    let display = OwnedDisplay::open()?;
     let mut major = 2;
     let mut minor = 3;
-    let rc = unsafe { x11::xinput2::XIQueryVersion(display, &mut major, &mut minor) };
+    let rc = unsafe { x11::xinput2::XIQueryVersion(display.as_ptr(), &mut major, &mut minor) };
     if rc != 0 {
-        unsafe { x11::xlib::XCloseDisplay(display) };
         bail!("XIQueryVersion failed with status {rc}");
     }
 
@@ -621,13 +691,7 @@ fn ensure_master_pointer_for_session(
     // inexpensive availability probe above handles the normal permission
     // denial; this ordering also prevents a race or late open failure from
     // leaking a newly created master pair.
-    let uinput_device = match create_uinput_pointer(&device_name) {
-        Ok(device) => device,
-        Err(error) => {
-            unsafe { x11::xlib::XCloseDisplay(display) };
-            return Err(error);
-        }
-    };
+    let uinput_device = create_uinput_pointer(&device_name)?;
     let mut change = x11::xinput2::XIAnyHierarchyChangeInfo::default();
     let name = CString::new(base.clone())?;
     unsafe {
@@ -641,16 +705,15 @@ fn ensure_master_pointer_for_session(
         (*add).send_core = 1;
         (*add).enable = 1;
     }
-    let rc = unsafe { x11::xinput2::XIChangeHierarchy(display, &mut change, 1) };
+    let rc = unsafe { x11::xinput2::XIChangeHierarchy(display.as_ptr(), &mut change, 1) };
     unsafe {
-        x11::xlib::XSync(display, 0);
+        x11::xlib::XSync(display.as_ptr(), 0);
     }
     if rc != 0 {
-        unsafe { x11::xlib::XCloseDisplay(display) };
         bail!("XIChangeHierarchy(XIAddMaster) failed with status {rc}");
     }
 
-    let devices = xi2_query_devices(display)?;
+    let devices = xi2_query_devices(display.as_ptr())?;
     let mut pointer_id = None;
     let mut keyboard_id = None;
     let pointer_name = master_pointer_device_name(&base);
@@ -669,7 +732,7 @@ fn ensure_master_pointer_for_session(
         .ok_or_else(|| anyhow!("failed to locate created master keyboard for '{cursor_id}'"))?;
 
     let slave_pointer_id = match wait_for_slave_id(
-        display,
+        display.as_ptr(),
         &device_name,
         x11::xinput2::XISlavePointer,
         Duration::from_secs(5),
@@ -679,14 +742,16 @@ fn ensure_master_pointer_for_session(
             // Never leave the fresh master pair behind when the slave never
             // hotplugs (no udev/libinput on this server): a stray master with
             // nothing attached is exactly the leak the startup reaper exists for.
-            let _ = remove_master_pointer(display, pointer_id);
-            unsafe { x11::xlib::XCloseDisplay(display) };
+            let _ = remove_master_pointer(display.as_ptr(), pointer_id);
             return Err(error);
         }
     };
-    attach_slave_to_master(display, slave_pointer_id, pointer_id)?;
-    set_flat_pointer_accel(display, slave_pointer_id);
-    unsafe { x11::xlib::XCloseDisplay(display) };
+    if let Err(error) = attach_slave_to_master(display.as_ptr(), slave_pointer_id, pointer_id) {
+        let _ = remove_master_pointer(display.as_ptr(), pointer_id);
+        return Err(error);
+    }
+    set_flat_pointer_accel(display.as_ptr(), slave_pointer_id);
+    drop(display);
 
     let ids = MasterPointerIds {
         pointer_id,
@@ -723,11 +788,10 @@ fn forget_master_pointer_inner(cursor_id: &str) {
         return;
     };
 
-    let Ok(display) = open_display() else {
+    let Ok(display) = OwnedDisplay::open() else {
         return;
     };
-    let _ = remove_master_pointer(display, ids.pointer_id);
-    unsafe { x11::xlib::XCloseDisplay(display) };
+    let _ = remove_master_pointer(display.as_ptr(), ids.pointer_id);
 }
 
 fn remove_master_pointer(display: *mut x11::xlib::Display, pointer_id: i32) -> Result<()> {
@@ -772,20 +836,20 @@ pub(crate) fn reap_orphaned_master_pointers() {
     let Ok(owner) = mpx_owner::Owner::current() else {
         return;
     };
-    let Ok(display) = open_display() else {
+    let Ok(display) = OwnedDisplay::open() else {
         return;
     };
     // Prevent an ID from being removed/reused by another X client between our
     // enumeration and removal. No network or arbitrary filesystem reads occur
     // under this grab: owner checks inspect local procfs and kill(pid, 0).
     unsafe {
-        x11::xlib::XGrabServer(display);
+        x11::xlib::XGrabServer(display.as_ptr());
     }
     // A panic while the server is grabbed would freeze every other X client
     // (the whole desktop) until this process dies. Catch it so the ungrab
     // below always runs, and report it like any other incomplete recovery.
     let result = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
-        for (id, use_, name) in xi2_query_devices(display)? {
+        for (id, use_, name) in xi2_query_devices(display.as_ptr())? {
             if use_ != x11::xinput2::XIMasterPointer {
                 continue;
             }
@@ -793,17 +857,17 @@ pub(crate) fn reap_orphaned_master_pointers() {
                 continue;
             };
             if candidate.stale_in(&owner) {
-                remove_master_pointer(display, id)?;
+                remove_master_pointer(display.as_ptr(), id)?;
                 tracing::info!(device_id = id, "removed orphaned Cua MPX master pair");
             }
         }
         Ok(())
     }));
     unsafe {
-        x11::xlib::XUngrabServer(display);
-        x11::xlib::XSync(display, 0);
-        x11::xlib::XCloseDisplay(display);
+        x11::xlib::XUngrabServer(display.as_ptr());
+        x11::xlib::XSync(display.as_ptr(), 0);
     }
+    drop(display);
     match result {
         Ok(Ok(())) => {}
         Ok(Err(error)) => tracing::warn!("MPX orphan recovery incomplete: {error}"),
@@ -977,9 +1041,8 @@ fn warp_master_pointer(
 /// on the virtual master is what reaches it (and there is no WM focus to steal).
 fn is_override_redirect(display: *mut x11::xlib::Display, window: x11::xlib::Window) -> bool {
     let mut attrs: x11::xlib::XWindowAttributes = unsafe { std::mem::zeroed() };
-    let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
+    let _err = IgnoreXErrorsGuard::install();
     let rc = unsafe { x11::xlib::XGetWindowAttributes(display, window, &mut attrs) };
-    unsafe { x11::xlib::XSetErrorHandler(previous_handler) };
     rc != 0 && attrs.override_redirect != 0
 }
 
@@ -1006,7 +1069,7 @@ fn root_child_of(
     window: x11::xlib::Window,
 ) -> Option<x11::xlib::Window> {
     let root = unsafe { x11::xlib::XDefaultRootWindow(display) };
-    let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
+    let _err = IgnoreXErrorsGuard::install_with_sync(display);
     let mut current = window;
     let mut result = None;
     for _ in 0..64 {
@@ -1035,10 +1098,6 @@ fn root_child_of(
             break;
         }
         current = parent;
-    }
-    unsafe {
-        x11::xlib::XSync(display, 0);
-        x11::xlib::XSetErrorHandler(previous_handler);
     }
     result
 }
@@ -1083,24 +1142,25 @@ fn virtual_master_input_state(
     let mut buttons = x11::xinput2::XIButtonState::default();
     let mut mods = x11::xinput2::XIModifierState::default();
     let mut group = x11::xinput2::XIModifierState::default();
-    let prev = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
-    let rc = unsafe {
-        x11::xinput2::XIQueryPointer(
-            display,
-            pointer_id,
-            root,
-            &mut root_ret,
-            &mut child_ret,
-            &mut rx,
-            &mut ry,
-            &mut wx,
-            &mut wy,
-            &mut buttons,
-            &mut mods,
-            &mut group,
-        )
+    let rc = {
+        let _err = IgnoreXErrorsGuard::install();
+        unsafe {
+            x11::xinput2::XIQueryPointer(
+                display,
+                pointer_id,
+                root,
+                &mut root_ret,
+                &mut child_ret,
+                &mut rx,
+                &mut ry,
+                &mut wx,
+                &mut wy,
+                &mut buttons,
+                &mut mods,
+                &mut group,
+            )
+        }
     };
-    unsafe { x11::xlib::XSetErrorHandler(prev) };
     let mut held = Vec::new();
     if rc != 0 && !buttons.mask.is_null() && buttons.mask_len > 0 {
         let mask = unsafe { std::slice::from_raw_parts(buttons.mask, buttons.mask_len as usize) };
@@ -1157,11 +1217,12 @@ fn release_stuck_virtual_input(
     if mods.locked != 0 || mods.latched != 0 {
         // A locked/latched modifier on the virtual master (CapsLock leaked
         // from an interrupted chord) would shift every later character.
-        unsafe {
-            let prev = x11::xlib::XSetErrorHandler(Some(ignore_x_error));
-            x11::xlib::XkbLockModifiers(display, ids.keyboard_id as u32, 0xff, 0);
-            x11::xlib::XkbLatchModifiers(display, ids.keyboard_id as u32, 0xff, 0);
-            x11::xlib::XSetErrorHandler(prev);
+        {
+            let _err = IgnoreXErrorsGuard::install_with_sync(display);
+            unsafe {
+                x11::xlib::XkbLockModifiers(display, ids.keyboard_id as u32, 0xff, 0);
+                x11::xlib::XkbLatchModifiers(display, ids.keyboard_id as u32, 0xff, 0);
+            }
         }
         released.push(format!(
             "locked/latched modifiers (0x{:x}/0x{:x})",
@@ -1178,16 +1239,14 @@ fn release_stuck_virtual_input(
 
 /// Release a device frozen by a synchronous grab; harmless when not frozen.
 fn thaw_device(display: *mut x11::xlib::Display, device_id: i32) {
+    let _err = IgnoreXErrorsGuard::install_with_sync(display);
     unsafe {
-        let prev = x11::xlib::XSetErrorHandler(Some(ignore_x_error));
         x11::xinput2::XIAllowEvents(
             display,
             device_id,
             x11::xinput2::XIAsyncDevice,
             x11::xlib::CurrentTime,
         );
-        x11::xlib::XSync(display, 0);
-        x11::xlib::XSetErrorHandler(prev);
     }
 }
 
@@ -1305,16 +1364,14 @@ fn prepare_x11_focus(display: *mut x11::xlib::Display, target: x11::xlib::Window
     // Preserve widget-local X focus when it already belongs to the target.
     // Focusing its toplevel instead can route keys away from that widget.
     if !x11_focus_is_within(display, target) {
+        let _err = IgnoreXErrorsGuard::install_with_sync(display);
         unsafe {
-            let previous_handler = x11::xlib::XSetErrorHandler(Some(ignore_x_error));
             x11::xlib::XSetInputFocus(
                 display,
                 target,
                 x11::xlib::RevertToParent,
                 x11::xlib::CurrentTime,
             );
-            x11::xlib::XSync(display, 0);
-            x11::xlib::XSetErrorHandler(previous_handler);
         }
     }
 }
@@ -1349,24 +1406,18 @@ pub fn with_x11_foreground<T>(
     let _foreground = FOREGROUND_TRANSACTION
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let display = unsafe { x11::xlib::XOpenDisplay(ptr::null()) };
-    if display.is_null() {
-        bail!("foreground_unavailable: cannot open DISPLAY to verify exact X11 input focus");
-    }
-    let _user_input = match user_input::Guard::start() {
-        Ok(guard) => guard,
-        Err(error) => {
-            unsafe {
-                x11::xlib::XCloseDisplay(display);
-            }
-            return Err(anyhow!("foreground_unavailable: physical-input observer could not start; no input was sent: {error}"));
-        }
-    };
-    let prior = ewmh_active_window(display);
+    let display = OwnedDisplay::open().map_err(|_| {
+        anyhow!("foreground_unavailable: cannot open DISPLAY to verify exact X11 input focus")
+    })?;
+    let display_ptr = display.as_ptr();
+    let _user_input = user_input::Guard::start().map_err(|error| {
+        anyhow!("foreground_unavailable: physical-input observer could not start; no input was sent: {error}")
+    })?;
+    let prior = ewmh_active_window(display_ptr);
     let mut prior_core_focus: x11::xlib::Window = 0;
     let mut prior_revert = 0;
     unsafe {
-        x11::xlib::XGetInputFocus(display, &mut prior_core_focus, &mut prior_revert);
+        x11::xlib::XGetInputFocus(display_ptr, &mut prior_core_focus, &mut prior_revert);
     }
     let timeout = std::time::Duration::from_millis(settle_ms.max(1000));
     let started = std::time::Instant::now();
@@ -1375,17 +1426,17 @@ pub fn with_x11_foreground<T>(
     let mut retried = false;
     let target = xid as x11::xlib::Window;
     let target_pid = crate::x11::window_owner_pid(xid);
-    let target_owner = x11_transient_owner(display, target);
-    let restore_focus = prior != Some(target) || !x11_focus_is_within(display, target);
-    prepare_x11_focus(display, target);
+    let target_owner = x11_transient_owner(display_ptr, target);
+    let restore_focus = prior != Some(target) || !x11_focus_is_within(display_ptr, target);
+    prepare_x11_focus(display_ptr, target);
     let mut interrupted = None;
     let focused = loop {
         if let Err(error) = user_input::checkpoint() {
             interrupted = Some(error);
             break false;
         }
-        let active = ewmh_active_window(display) == Some(target);
-        if active && x11_focus_is_within(display, target) {
+        let active = ewmh_active_window(display_ptr) == Some(target);
+        if active && x11_focus_is_within(display_ptr, target) {
             break true;
         }
         if std::time::Instant::now() >= deadline {
@@ -1395,7 +1446,7 @@ pub fn with_x11_foreground<T>(
         // once, even when it fails after dispatching part of an action.
         if !retried && std::time::Instant::now() >= retry_at {
             retried = true;
-            prepare_x11_focus(display, target);
+            prepare_x11_focus(display_ptr, target);
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
@@ -1406,7 +1457,7 @@ pub fn with_x11_foreground<T>(
             .and_then(|()| body())
             .and_then(|value| user_input::checkpoint().map(|()| value))
     } else {
-        let active = ewmh_active_window(display).unwrap_or(0);
+        let active = ewmh_active_window(display_ptr).unwrap_or(0);
         Err(anyhow::anyhow!(
             "foreground_unavailable: X11 did not confirm active window and input focus within \
              exact target 0x{xid:x} before the {:?} deadline (active=0x{active:x}); no input was sent",
@@ -1415,8 +1466,8 @@ pub fn with_x11_foreground<T>(
     };
 
     let restored = (|| -> Result<()> {
-        if !focused && prior_core_focus != 0 && x11_focus_is_within(display, target) {
-            restore_x11_core_focus(display, prior_core_focus, prior_revert);
+        if !focused && prior_core_focus != 0 && x11_focus_is_within(display_ptr, target) {
+            restore_x11_core_focus(display_ptr, prior_core_focus, prior_revert);
         }
         if !restore_focus {
             return Ok(());
@@ -1424,14 +1475,14 @@ pub fn with_x11_foreground<T>(
         let Some(prior) = prior else {
             return Ok(());
         };
-        let current = ewmh_active_window(display);
-        if current == Some(prior) && x11_focus_is_within(display, prior) {
+        let current = ewmh_active_window(display_ptr);
+        if current == Some(prior) && x11_focus_is_within(display_ptr, prior) {
             return Ok(());
         }
         let owned = current.is_some_and(|active| {
             active == target
                 || Some(active) == target_owner
-                || x11_transient_reaches(display, active, target)
+                || x11_transient_reaches(display_ptr, active, target)
         });
         if !owned {
             if target_pid.is_some() && current.and_then(crate::x11::window_owner_pid) == target_pid
@@ -1440,18 +1491,18 @@ pub fn with_x11_foreground<T>(
             }
             return Ok(());
         }
-        ewmh_activate_window(display, prior, target);
+        ewmh_activate_window(display_ptr, prior, target);
         let restore_deadline = std::time::Instant::now() + timeout;
         loop {
-            let active = ewmh_active_window(display);
-            if active == Some(prior) && x11_focus_is_within(display, prior) {
+            let active = ewmh_active_window(display_ptr);
+            if active == Some(prior) && x11_focus_is_within(display_ptr, prior) {
                 break;
             }
             if active.is_some_and(|active| {
                 active != prior
                     && active != target
                     && Some(active) != target_owner
-                    && !x11_transient_reaches(display, active, target)
+                    && !x11_transient_reaches(display_ptr, active, target)
             }) {
                 if target_pid.is_some()
                     && active.and_then(crate::x11::window_owner_pid) == target_pid
@@ -1465,23 +1516,19 @@ pub fn with_x11_foreground<T>(
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        if prior_core_focus != 0 && ewmh_active_window(display) == Some(prior) {
-            restore_x11_core_focus(display, prior_core_focus, prior_revert);
+        if prior_core_focus != 0 && ewmh_active_window(display_ptr) == Some(prior) {
+            restore_x11_core_focus(display_ptr, prior_core_focus, prior_revert);
         }
         Ok(())
     })();
-    unsafe {
-        x11::xlib::XCloseDisplay(display);
-    }
+    drop(display);
     result.and_then(|value| restored.map(|()| value))
 }
 
 fn restore_x11_core_focus(display: *mut x11::xlib::Display, focus: x11::xlib::Window, revert: i32) {
+    let _err = IgnoreXErrorsGuard::install_with_sync(display);
     unsafe {
-        let previous_handler = x11::xlib::XSetErrorHandler(Some(ignore_x_error));
         x11::xlib::XSetInputFocus(display, focus, revert, x11::xlib::CurrentTime);
-        x11::xlib::XSync(display, 0);
-        x11::xlib::XSetErrorHandler(previous_handler);
     }
 }
 
@@ -1489,12 +1536,10 @@ fn x11_transient_owner(
     display: *mut x11::xlib::Display,
     window: x11::xlib::Window,
 ) -> Option<x11::xlib::Window> {
+    let _err = IgnoreXErrorsGuard::install_with_sync(display);
     unsafe {
-        let previous_handler = x11::xlib::XSetErrorHandler(Some(ignore_x_error));
         let mut owner = 0;
         let status = x11::xlib::XGetTransientForHint(display, window, &mut owner);
-        x11::xlib::XSync(display, 0);
-        x11::xlib::XSetErrorHandler(previous_handler);
         (status != 0 && owner != 0 && owner != window).then_some(owner)
     }
 }
@@ -1517,52 +1562,45 @@ fn x11_transient_reaches(
 }
 
 fn x11_focus_is_within(display: *mut x11::xlib::Display, target: x11::xlib::Window) -> bool {
-    let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
-    let result = (|| {
-        let mut focused: x11::xlib::Window = 0;
-        let mut revert_to = 0;
-        unsafe {
-            x11::xlib::XGetInputFocus(display, &mut focused, &mut revert_to);
+    let _err = IgnoreXErrorsGuard::install_with_sync(display);
+    let mut focused: x11::xlib::Window = 0;
+    let mut revert_to = 0;
+    unsafe {
+        x11::xlib::XGetInputFocus(display, &mut focused, &mut revert_to);
+    }
+    if focused == target {
+        return true;
+    }
+    let root = unsafe { x11::xlib::XDefaultRootWindow(display) };
+    while focused != 0 && focused != root {
+        let mut query_root = 0;
+        let mut parent = 0;
+        let mut children: *mut x11::xlib::Window = ptr::null_mut();
+        let mut child_count = 0;
+        let status = unsafe {
+            x11::xlib::XQueryTree(
+                display,
+                focused,
+                &mut query_root,
+                &mut parent,
+                &mut children,
+                &mut child_count,
+            )
+        };
+        if !children.is_null() {
+            unsafe {
+                x11::xlib::XFree(children.cast());
+            }
         }
-        if focused == target {
+        if status == 0 || parent == 0 || parent == focused {
+            return false;
+        }
+        if parent == target {
             return true;
         }
-        let root = unsafe { x11::xlib::XDefaultRootWindow(display) };
-        while focused != 0 && focused != root {
-            let mut query_root = 0;
-            let mut parent = 0;
-            let mut children: *mut x11::xlib::Window = ptr::null_mut();
-            let mut child_count = 0;
-            let status = unsafe {
-                x11::xlib::XQueryTree(
-                    display,
-                    focused,
-                    &mut query_root,
-                    &mut parent,
-                    &mut children,
-                    &mut child_count,
-                )
-            };
-            if !children.is_null() {
-                unsafe {
-                    x11::xlib::XFree(children.cast());
-                }
-            }
-            if status == 0 || parent == 0 || parent == focused {
-                return false;
-            }
-            if parent == target {
-                return true;
-            }
-            focused = parent;
-        }
-        false
-    })();
-    unsafe {
-        x11::xlib::XSync(display, 0);
-        x11::xlib::XSetErrorHandler(previous_handler);
+        focused = parent;
     }
-    result
+    false
 }
 
 /// Activate `xid` and LEAVE it active (no restore) — the persistent foreground
@@ -1570,34 +1608,33 @@ fn x11_focus_is_within(display: *mut x11::xlib::Display, target: x11::xlib::Wind
 /// the caller can report/inspect it. Best-effort; returns `None` prior on a
 /// headless display.
 pub fn x11_activate_window_persistent(xid: u64) -> Result<Option<u64>> {
-    let display = unsafe { x11::xlib::XOpenDisplay(ptr::null()) };
-    if display.is_null() {
-        bail!(
+    let display = OwnedDisplay::open().map_err(|_| {
+        anyhow!(
             "cannot activate window: no X display (DISPLAY={:?})",
             std::env::var("DISPLAY").ok()
-        );
-    }
-    let prior = ewmh_active_window(display).map(|w| w as u64);
+        )
+    })?;
+    let display_ptr = display.as_ptr();
+    let prior = ewmh_active_window(display_ptr).map(|w| w as u64);
     ewmh_activate_window(
-        display,
+        display_ptr,
         xid as x11::xlib::Window,
         prior.unwrap_or(0) as x11::xlib::Window,
     );
-    unsafe {
+    {
         // Some WMs honor `_NET_ACTIVE_WINDOW` as raise-only. Persistent
         // activation must establish input focus too, just like the bounded
         // foreground rung above, or `bring_to_front` can report success while
         // keyboard focus remains on the previous window.
-        let previous_handler = x11::xlib::XSetErrorHandler(Some(ignore_x_error));
-        x11::xlib::XSetInputFocus(
-            display,
-            xid as x11::xlib::Window,
-            x11::xlib::RevertToParent,
-            x11::xlib::CurrentTime,
-        );
-        x11::xlib::XSync(display, 0);
-        x11::xlib::XSetErrorHandler(previous_handler);
-        x11::xlib::XCloseDisplay(display);
+        let _err = IgnoreXErrorsGuard::install_with_sync(display_ptr);
+        unsafe {
+            x11::xlib::XSetInputFocus(
+                display_ptr,
+                xid as x11::xlib::Window,
+                x11::xlib::RevertToParent,
+                x11::xlib::CurrentTime,
+            );
+        }
     }
     Ok(prior)
 }
@@ -1681,7 +1718,8 @@ pub fn send_parallel_virtual_pointer_drags(drags: &[(String, VirtualPointerDrag)
             last_use.insert(cursor_id.clone(), std::time::Instant::now());
         }
     }
-    let display = open_display()?;
+    let display_guard = OwnedDisplay::open()?;
+    let display = display_guard.as_ptr();
     supports_parallel_pointer_injection(display)?;
 
     struct ActiveDrag {
@@ -1847,9 +1885,6 @@ pub fn send_parallel_virtual_pointer_drags(drags: &[(String, VirtualPointerDrag)
     // still saved and restored around each gesture.
     let _ = drags;
     restore_focus_state(display, &saved_focus);
-    unsafe {
-        x11::xlib::XCloseDisplay(display);
-    }
     result
 }
 
@@ -1992,7 +2027,7 @@ fn window_screen_bounds(
     display: *mut x11::xlib::Display,
     window: x11::xlib::Window,
 ) -> Option<(i32, i32, u32, u32)> {
-    let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
+    let _err = IgnoreXErrorsGuard::install_with_sync(display);
     let mut root: x11::xlib::Window = 0;
     let (mut gx, mut gy) = (0i32, 0i32);
     let (mut width, mut height, mut border, mut depth) = (0u32, 0u32, 0u32, 0u32);
@@ -2022,10 +2057,6 @@ fn window_screen_bounds(
             result = Some((dx, dy, width, height));
         }
     }
-    unsafe {
-        x11::xlib::XSync(display, 0);
-        x11::xlib::XSetErrorHandler(previous_handler);
-    }
     result
 }
 
@@ -2037,12 +2068,10 @@ fn bounds_contain(bounds: (i32, i32, u32, u32), x: i32, y: i32) -> bool {
 /// Describe a mapped override-redirect root child as a [`PopupWindow`].
 fn popup_info(display: *mut x11::xlib::Display, child: x11::xlib::Window) -> Option<PopupWindow> {
     let mut attrs: x11::xlib::XWindowAttributes = unsafe { std::mem::zeroed() };
-    let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
-    let rc = unsafe { x11::xlib::XGetWindowAttributes(display, child, &mut attrs) };
-    unsafe {
-        x11::xlib::XSync(display, 0);
-        x11::xlib::XSetErrorHandler(previous_handler);
-    }
+    let rc = {
+        let _err = IgnoreXErrorsGuard::install_with_sync(display);
+        unsafe { x11::xlib::XGetWindowAttributes(display, child, &mut attrs) }
+    };
     if rc == 0 || attrs.override_redirect == 0 || attrs.map_state != x11::xlib::IsViewable {
         return None;
     }
@@ -2077,35 +2106,24 @@ fn mapped_popups(display: *mut x11::xlib::Display) -> Vec<PopupWindow> {
 /// The mapped override-redirect popup (menu, popover, combo list) under the
 /// screen point, if any.
 pub fn popup_under_screen_point(x: i32, y: i32) -> Option<PopupWindow> {
-    let display = open_display().ok()?;
-    let popup = root_child_under_point(display, x, y).and_then(|child| popup_info(display, child));
-    unsafe {
-        x11::xlib::XCloseDisplay(display);
-    }
-    popup
+    let display = OwnedDisplay::open().ok()?;
+    root_child_under_point(display.as_ptr(), x, y)
+        .and_then(|child| popup_info(display.as_ptr(), child))
 }
 
 /// `xid` described as a popup when it is a mapped override-redirect window.
 pub fn popup_window_info(xid: u64) -> Option<PopupWindow> {
-    let display = open_display().ok()?;
-    let popup = popup_info(display, xid as x11::xlib::Window);
-    unsafe {
-        x11::xlib::XCloseDisplay(display);
-    }
-    popup
+    let display = OwnedDisplay::open().ok()?;
+    popup_info(display.as_ptr(), xid as x11::xlib::Window)
 }
 
 /// Mapped popups on the screen right now (bottom to top), for a caller that
 /// wants "the menu that is open" without a window id.
 pub fn mapped_popup_windows() -> Vec<PopupWindow> {
-    let Ok(display) = open_display() else {
+    let Ok(display) = OwnedDisplay::open() else {
         return Vec::new();
     };
-    let popups = mapped_popups(display);
-    unsafe {
-        x11::xlib::XCloseDisplay(display);
-    }
-    popups
+    mapped_popups(display.as_ptr())
 }
 
 /// `_NET_WM_WINDOW_TYPE` says the popup is a tooltip / notification / DND
@@ -2125,27 +2143,25 @@ fn popup_is_passive(display: *mut x11::xlib::Display, window: x11::xlib::Window)
     let mut nitems: std::os::raw::c_ulong = 0;
     let mut bytes_after: std::os::raw::c_ulong = 0;
     let mut prop: *mut std::os::raw::c_uchar = ptr::null_mut();
-    let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
-    let rc = unsafe {
-        x11::xlib::XGetWindowProperty(
-            display,
-            window,
-            type_atom,
-            0,
-            8,
-            0,
-            x11::xlib::XA_ATOM,
-            &mut actual_type,
-            &mut actual_format,
-            &mut nitems,
-            &mut bytes_after,
-            &mut prop,
-        )
+    let rc = {
+        let _err = IgnoreXErrorsGuard::install_with_sync(display);
+        unsafe {
+            x11::xlib::XGetWindowProperty(
+                display,
+                window,
+                type_atom,
+                0,
+                8,
+                0,
+                x11::xlib::XA_ATOM,
+                &mut actual_type,
+                &mut actual_format,
+                &mut nitems,
+                &mut bytes_after,
+                &mut prop,
+            )
+        }
     };
-    unsafe {
-        x11::xlib::XSync(display, 0);
-        x11::xlib::XSetErrorHandler(previous_handler);
-    }
     let mut result = false;
     if rc == 0 && !prop.is_null() {
         if actual_format == 32 && nitems > 0 {
@@ -2173,26 +2189,23 @@ fn intern_atom(display: *mut x11::xlib::Display, name: &str) -> x11::xlib::Atom 
 /// so the virtual master keyboard route is silently lost while it is up.
 /// Tooltips / notifications are not grabs and do not count.
 pub fn popup_of_pid(pid: u32) -> Option<PopupWindow> {
-    let display = open_display().ok()?;
-    let popup = mapped_popups(display)
+    let display = OwnedDisplay::open().ok()?;
+    mapped_popups(display.as_ptr())
         .into_iter()
         .rev()
         .filter(|popup| popup.pid == Some(pid))
-        .find(|popup| !popup_is_passive(display, popup.window as x11::xlib::Window));
-    unsafe {
-        x11::xlib::XCloseDisplay(display);
-    }
-    popup
+        .find(|popup| !popup_is_passive(display.as_ptr(), popup.window as x11::xlib::Window))
 }
 
 /// `_NET_WM_PID` of the window holding the core keyboard focus, walking up
 /// its X parents (the focus often sits on a child of the client toplevel).
 pub fn core_focus_owner_pid() -> Option<u32> {
-    let display = open_display().ok()?;
+    let display = OwnedDisplay::open().ok()?;
+    let display_ptr = display.as_ptr();
     let mut focus: x11::xlib::Window = 0;
     let mut revert: std::os::raw::c_int = 0;
-    unsafe { x11::xlib::XGetInputFocus(display, &mut focus, &mut revert) };
-    let root = unsafe { x11::xlib::XDefaultRootWindow(display) };
+    unsafe { x11::xlib::XGetInputFocus(display_ptr, &mut focus, &mut revert) };
+    let root = unsafe { x11::xlib::XDefaultRootWindow(display_ptr) };
     let mut owner = None;
     let mut current = focus;
     for _ in 0..8 {
@@ -2208,21 +2221,19 @@ pub fn core_focus_owner_pid() -> Option<u32> {
         let mut qroot: x11::xlib::Window = 0;
         let mut children: *mut x11::xlib::Window = ptr::null_mut();
         let mut n: std::os::raw::c_uint = 0;
-        let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
-        let rc = unsafe {
-            x11::xlib::XQueryTree(
-                display,
-                current,
-                &mut qroot,
-                &mut parent,
-                &mut children,
-                &mut n,
-            )
+        let rc = {
+            let _err = IgnoreXErrorsGuard::install_with_sync(display_ptr);
+            unsafe {
+                x11::xlib::XQueryTree(
+                    display_ptr,
+                    current,
+                    &mut qroot,
+                    &mut parent,
+                    &mut children,
+                    &mut n,
+                )
+            }
         };
-        unsafe {
-            x11::xlib::XSync(display, 0);
-            x11::xlib::XSetErrorHandler(previous_handler);
-        }
         if !children.is_null() {
             unsafe { x11::xlib::XFree(children as *mut _) };
         }
@@ -2230,9 +2241,6 @@ pub fn core_focus_owner_pid() -> Option<u32> {
             break;
         }
         current = parent;
-    }
-    unsafe {
-        x11::xlib::XCloseDisplay(display);
     }
     owner
 }
@@ -2288,14 +2296,12 @@ pub fn send_keys_under_popup_grab(
         }
         .into());
     }
-    let display = open_display()?;
-    let saved = save_focus_state(display);
+    let display = OwnedDisplay::open()?;
+    let saved = save_focus_state(display.as_ptr());
     let sent = send();
-    unsafe { x11::xlib::XSync(display, 0) };
-    let unchanged = focus_state_unchanged(display, &saved);
-    unsafe {
-        x11::xlib::XCloseDisplay(display);
-    }
+    unsafe { x11::xlib::XSync(display.as_ptr(), 0) };
+    let unchanged = focus_state_unchanged(display.as_ptr(), &saved);
+    drop(display);
     sent?;
     Ok(KeyboardDeliveryReport {
         virtual_focus_held: true,
@@ -2481,18 +2487,17 @@ fn window_title_for_report(display: *mut x11::xlib::Display, window: x11::xlib::
         }
         None
     }
-    let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
-    let mut title = name_of(display, window);
-    if title.is_none() {
-        title = window_children(display, window)
-            .into_iter()
-            .rev()
-            .find_map(|kid| name_of(display, kid));
-    }
-    unsafe {
-        x11::xlib::XSync(display, 0);
-        x11::xlib::XSetErrorHandler(previous_handler);
-    }
+    let title = {
+        let _err = IgnoreXErrorsGuard::install_with_sync(display);
+        let mut title = name_of(display, window);
+        if title.is_none() {
+            title = window_children(display, window)
+                .into_iter()
+                .rev()
+                .find_map(|kid| name_of(display, kid));
+        }
+        title
+    };
     title.unwrap_or_default()
 }
 
@@ -2551,16 +2556,15 @@ fn occluding_window(
     let frame = root_child_of(display, window);
     match (under, frame) {
         (Some(under), Some(frame)) if under != frame && !is_override_redirect(display, under) => {
-            let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
-            let covering_client = window_children(display, under)
-                .into_iter()
-                .find(|kid| crate::x11::window_pid(*kid).is_some());
-            let covering_pid = crate::x11::window_pid(under)
-                .or_else(|| covering_client.and_then(crate::x11::window_pid));
-            unsafe {
-                x11::xlib::XSync(display, 0);
-                x11::xlib::XSetErrorHandler(previous_handler);
-            }
+            let (covering_client, covering_pid) = {
+                let _err = IgnoreXErrorsGuard::install_with_sync(display);
+                let covering_client = window_children(display, under)
+                    .into_iter()
+                    .find(|kid| crate::x11::window_pid(*kid).is_some());
+                let covering_pid = crate::x11::window_pid(under)
+                    .or_else(|| covering_client.and_then(crate::x11::window_pid));
+                (covering_client, covering_pid)
+            };
             let target_pid = crate::x11::window_pid(window);
             let title = window_title_for_report(display, under);
             // The app's own window (a dialog, a file chooser) sits over the
@@ -2584,6 +2588,19 @@ fn occluding_window(
         (Some(_), Some(_)) | (None, _) => Ok(PointCover::Clear),
         (Some(_), None) => bail!("target window {window} is not mapped on this screen"),
     }
+}
+
+/// Check whether a screen-absolute point inside `xid` is unoccluded by any
+/// other application's window (either `xid` itself or another window of the
+/// same PID sits topmost at `(screen_x, screen_y)`).
+pub fn is_window_point_unoccluded(xid: u64, screen_x: i32, screen_y: i32) -> bool {
+    let Ok(display) = OwnedDisplay::open() else {
+        return false;
+    };
+    matches!(
+        occluding_window(display.as_ptr(), xid as x11::xlib::Window, screen_x, screen_y),
+        Ok(PointCover::Clear | PointCover::SameApp(_))
+    )
 }
 
 /// What sits over the screen point a background pointer action aims at.
@@ -2650,7 +2667,8 @@ pub fn send_virtual_pointer_click_report(
         .lock()
         .unwrap()
         .insert(cursor_id.to_owned(), std::time::Instant::now());
-    let display = open_display()?;
+    let display_guard = OwnedDisplay::open()?;
+    let display = display_guard.as_ptr();
     supports_parallel_pointer_injection(display)?;
     let mut saved_focus = save_focus_state(display);
     saved_focus.target_pids = vec![click.target_window]
@@ -2709,9 +2727,6 @@ pub fn send_virtual_pointer_click_report(
     })();
 
     restore_focus_state(display, &saved_focus);
-    unsafe {
-        x11::xlib::XCloseDisplay(display);
-    }
     result
 }
 
@@ -2728,7 +2743,8 @@ pub fn send_virtual_pointer_drag(
         .lock()
         .unwrap()
         .insert(cursor_id.to_owned(), std::time::Instant::now());
-    let display = open_display()?;
+    let display_guard = OwnedDisplay::open()?;
+    let display = display_guard.as_ptr();
     supports_parallel_pointer_injection(display)?;
     let mut saved_focus = save_focus_state(display);
     saved_focus.target_pids = vec![drag.target_window]
@@ -2807,9 +2823,6 @@ pub fn send_virtual_pointer_drag(
     })();
 
     restore_focus_state(display, &saved_focus);
-    unsafe {
-        x11::xlib::XCloseDisplay(display);
-    }
     result
 }
 
@@ -2835,7 +2848,8 @@ pub struct VirtualPointerScroll {
 /// torn down and focus restored on exit, matching the click/drag paths.
 pub fn send_virtual_pointer_scroll(cursor_id: &str, scroll: &VirtualPointerScroll) -> Result<()> {
     let _op = mpx_op_guard(cursor_id);
-    let display = open_display()?;
+    let display_guard = OwnedDisplay::open()?;
+    let display = display_guard.as_ptr();
     supports_parallel_pointer_injection(display)?;
     let mut saved_focus = save_focus_state(display);
     saved_focus.target_pids = vec![scroll.target_window]
@@ -2870,9 +2884,6 @@ pub fn send_virtual_pointer_scroll(cursor_id: &str, scroll: &VirtualPointerScrol
 
     let _ = cursor_id; // master pair retained for reuse (see the drag path).
     restore_focus_state(display, &saved_focus);
-    unsafe {
-        x11::xlib::XCloseDisplay(display);
-    }
     result
 }
 
@@ -2946,15 +2957,13 @@ fn restore_focus_state(display: *mut x11::xlib::Display, saved: &SavedFocus) {
         {
             return;
         }
-        let previous_handler = x11::xlib::XSetErrorHandler(Some(ignore_x_error));
+        let _err = IgnoreXErrorsGuard::install_with_sync(display);
         x11::xlib::XSetInputFocus(
             display,
             saved.core_focus,
             saved.core_revert_to,
             x11::xlib::CurrentTime,
         );
-        x11::xlib::XSync(display, 0);
-        x11::xlib::XSetErrorHandler(previous_handler);
     }
 }
 
@@ -3479,6 +3488,113 @@ fn type_text_with_preflight<G>(
     Ok(guards)
 }
 
+fn count_spare_keycodes(mapping: &GetKeyboardMappingReply) -> usize {
+    let per = mapping.keysyms_per_keycode as usize;
+    if per == 0 {
+        return 0;
+    }
+    mapping
+        .keysyms
+        .chunks(per)
+        .filter(|syms| syms.iter().all(|&s| s == 0))
+        .count()
+}
+
+/// Partition `text` into contiguous chunks such that each chunk requires at
+/// most as many distinct unmapped keysyms as the X keymap has spare keycodes.
+/// Returns `None` when `text` contains unmapped characters and zero spare
+/// keycodes exist.
+fn chunk_text_for_spare_keycodes(
+    text: &str,
+    mapping: &GetKeyboardMappingReply,
+) -> Option<Vec<String>> {
+    let spares = count_spare_keycodes(mapping);
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut unmapped = std::collections::HashSet::new();
+    for ch in text.chars() {
+        let ks = keysym_for_char(ch);
+        let needs_spare = !mapping.keysyms.contains(&ks);
+        if needs_spare {
+            if spares == 0 {
+                return None;
+            }
+            if !unmapped.contains(&ks) && unmapped.len() >= spares {
+                chunks.push(std::mem::take(&mut current));
+                unmapped.clear();
+            }
+            unmapped.insert(ks);
+        }
+        current.push(ch);
+    }
+    if !current.is_empty() || chunks.is_empty() {
+        chunks.push(current);
+    }
+    Some(chunks)
+}
+
+fn paste_text_xtest_already_focused(text: &str, is_terminal: bool) -> Result<()> {
+    use cua_driver_core::clipboard::ClipboardBackend as _;
+
+    if text.is_empty() {
+        return Ok(());
+    }
+    let clipboard = crate::clipboard::LinuxClipboard::new();
+    let prior = clipboard.read_text().ok().flatten();
+    clipboard
+        .write_text(text.to_owned())
+        .map_err(|error| anyhow!("clipboard paste write failed: {error}"))?;
+    let modifiers: &[&str] = if is_terminal {
+        &["ctrl", "shift"]
+    } else {
+        &["ctrl"]
+    };
+    let paste_result = send_key_xtest("v", modifiers);
+    // Allow the focused application to fetch the X11 CLIPBOARD selection
+    // before we restore the prior clipboard contents.
+    sleep(Duration::from_millis(80));
+    if let Some(previous) = prior {
+        let _ = clipboard.write_text(previous);
+    }
+    paste_result
+}
+
+/// Foreground clipboard-paste helper for UTF-8 / CJK text when spare-keycode
+/// typing cannot cover the string (e.g., zero spare keycodes or an X client
+/// that does not advertise `_NET_WM_PING`).
+///
+/// Saves prior UTF-8 clipboard text (best-effort), writes `text`, sends
+/// `Ctrl+V` (or `Ctrl+Shift+V` when `is_terminal` is true) via foreground
+/// XTest, settles 80ms for selection transfer, and restores prior clipboard
+/// contents. Pass `xid == 0` to paste into the currently focused window.
+pub fn paste_text_foreground(xid: u32, text: &str, is_terminal: bool) -> anyhow::Result<()> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    if xid != 0 {
+        with_x11_foreground(u64::from(xid), 80, || {
+            paste_text_xtest_already_focused(text, is_terminal)
+        })
+    } else {
+        paste_text_xtest_already_focused(text, is_terminal)
+    }
+}
+
+fn is_focused_window_terminal(conn: &RustConnection) -> bool {
+    if crate::x11::active_window_xid()
+        .map(u64::from)
+        .is_some_and(crate::terminal::is_terminal_window)
+    {
+        return true;
+    }
+    conn.get_input_focus()
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .map(|reply| reply.focus)
+        .filter(|focus| *focus > 1)
+        .is_some_and(|focus| crate::terminal::is_terminal_window(u64::from(focus)))
+}
+
 pub fn send_type_text_with_delay(xid: u64, text: &str, inter_char_ms: u64) -> Result<()> {
     let _keymap = KEYMAP_LOCK
         .lock()
@@ -3493,70 +3609,85 @@ pub fn send_type_text_with_delay(xid: u64, text: &str, inter_char_ms: u64) -> Re
         &mapping,
         text.chars().map(keysym_for_char),
     )?;
-    let _guards = type_text_with_preflight(
-        text,
-        &mapping,
-        |ch, mapping| keycode_for_keysym(&conn, mapping, keysym_for_char(ch), &ch.to_string()),
-        |keycode, needs_shift| {
-            user_input::checkpoint()?;
-            keymap_barrier::dispatch(|| {
-                let state = if needs_shift {
-                    KeyButMask::SHIFT
-                } else {
-                    KeyButMask::from(0u16)
-                };
+    let chunks =
+        chunk_text_for_spare_keycodes(text, &mapping).unwrap_or_else(|| vec![text.to_owned()]);
+    let mut dispatched_any = false;
+    for chunk in &chunks {
+        let chunk_result = type_text_with_preflight(
+            chunk,
+            &mapping,
+            |ch, mapping| keycode_for_keysym(&conn, mapping, keysym_for_char(ch), &ch.to_string()),
+            |keycode, needs_shift| {
+                user_input::checkpoint()?;
+                keymap_barrier::dispatch(|| {
+                    let state = if needs_shift {
+                        KeyButMask::SHIFT
+                    } else {
+                        KeyButMask::from(0u16)
+                    };
 
-                let press = KeyPressEvent {
-                    response_type: KEY_PRESS_EVENT,
-                    detail: keycode,
-                    sequence: 0,
-                    time: x11rb::CURRENT_TIME,
-                    root,
-                    event: window,
-                    child: x11rb::NONE,
-                    root_x: 0,
-                    root_y: 0,
-                    event_x: 0,
-                    event_y: 0,
-                    state,
-                    same_screen: true,
-                };
-                let release = KeyReleaseEvent {
-                    response_type: KEY_RELEASE_EVENT,
-                    detail: keycode,
-                    sequence: 0,
-                    time: x11rb::CURRENT_TIME,
-                    root,
-                    event: window,
-                    child: x11rb::NONE,
-                    root_x: 0,
-                    root_y: 0,
-                    event_x: 0,
-                    event_y: 0,
-                    state,
-                    same_screen: true,
-                };
+                    let press = KeyPressEvent {
+                        response_type: KEY_PRESS_EVENT,
+                        detail: keycode,
+                        sequence: 0,
+                        time: x11rb::CURRENT_TIME,
+                        root,
+                        event: window,
+                        child: x11rb::NONE,
+                        root_x: 0,
+                        root_y: 0,
+                        event_x: 0,
+                        event_y: 0,
+                        state,
+                        same_screen: true,
+                    };
+                    let release = KeyReleaseEvent {
+                        response_type: KEY_RELEASE_EVENT,
+                        detail: keycode,
+                        sequence: 0,
+                        time: x11rb::CURRENT_TIME,
+                        root,
+                        event: window,
+                        child: x11rb::NONE,
+                        root_x: 0,
+                        root_y: 0,
+                        event_x: 0,
+                        event_y: 0,
+                        state,
+                        same_screen: true,
+                    };
 
-                conn.send_event(false, window, EventMask::KEY_PRESS, press)?;
-                // Start the hold interval after sending the press, not while it is buffered.
-                conn.flush()?;
-                sleep(Duration::from_millis(KEY_DELAY_MS));
-                conn.send_event(false, window, EventMask::KEY_RELEASE, release)?;
-                conn.flush()?;
-                if inter_char_ms > 0 {
-                    sleep(Duration::from_millis(inter_char_ms));
+                    dispatched_any = true;
+                    conn.send_event(false, window, EventMask::KEY_PRESS, press)?;
+                    // Start the hold interval after sending the press, not while it is buffered.
+                    conn.flush()?;
+                    sleep(Duration::from_millis(KEY_DELAY_MS));
+                    conn.send_event(false, window, EventMask::KEY_RELEASE, release)?;
+                    conn.flush()?;
+                    if inter_char_ms > 0 {
+                        sleep(Duration::from_millis(inter_char_ms));
+                    }
+                    Ok(())
+                })
+            },
+            || {
+                conn.get_input_focus()?.reply()?;
+                if let Some(barrier) = &barrier {
+                    barrier.wait()?;
                 }
                 Ok(())
-            })
-        },
-        || {
-            conn.get_input_focus()?.reply()?;
-            if let Some(barrier) = &barrier {
-                barrier.wait()?;
+            },
+        );
+        match chunk_result {
+            Ok(_guards) => {}
+            Err(err) => {
+                if dispatched_any && !keymap_barrier::delivery_is_unconfirmed(&err) {
+                    return Err(keymap_barrier::unconfirmed(format!("{err:#}")));
+                }
+                return Err(err);
             }
-            Ok(())
-        },
-    )?;
+        }
+    }
     Ok(())
 }
 
@@ -3568,52 +3699,122 @@ pub fn send_type_text_with_delay(xid: u64, text: &str, inter_char_ms: u64) -> Re
 /// argument because XTest always delivers to the focused window; the caller
 /// focuses the target by clicking it first. `\n`/`\t` map to Return/Tab.
 pub fn send_type_text_xtest(text: &str) -> Result<()> {
-    let _keymap = KEYMAP_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    use x11rb::protocol::xtest::ConnectionExt as _;
-    let (conn, _) = connect_x11_for_input()?;
-    let mapping = conn.get_keyboard_mapping(8, 248)?.reply()?;
-    let barrier = KeymapBarrier::prepare(&conn, None, &mapping, text.chars().map(keysym_for_char))?;
-    // Shift keycode (modifier index 0) for shifted characters.
-    let modmap = conn.get_modifier_mapping()?.reply()?;
-    let kpm = modmap.keycodes_per_modifier() as usize;
-    let shift_kc = modmap
-        .keycodes
-        .get(..kpm)
-        .and_then(|s| s.iter().copied().find(|&k| k != 0))
-        .unwrap_or(50);
-    let _guards = type_text_with_preflight(
-        text,
-        &mapping,
-        |ch, mapping| keycode_for_keysym(&conn, mapping, keysym_for_char(ch), &ch.to_string()),
-        |keycode, needs_shift| {
-            user_input::checkpoint()?;
-            if let Some(barrier) = &barrier {
-                barrier.check_focus()?;
-            }
-            keymap_barrier::dispatch(|| {
-                if needs_shift {
-                    conn.xtest_fake_input(KEY_PRESS_EVENT, shift_kc, 0, x11rb::NONE, 0, 0, 0)?;
+    let fallback: Option<(String, bool)> = {
+        let _keymap = KEYMAP_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        use x11rb::protocol::xtest::ConnectionExt as _;
+        let (conn, _) = connect_x11_for_input()?;
+        let mapping = conn.get_keyboard_mapping(8, 248)?.reply()?;
+        let chunks = chunk_text_for_spare_keycodes(text, &mapping);
+        let barrier_res =
+            KeymapBarrier::prepare(&conn, None, &mapping, text.chars().map(keysym_for_char));
+        match (chunks, barrier_res) {
+            (Some(chunks), Ok(barrier)) => {
+                // Shift keycode (modifier index 0) for shifted characters.
+                let modmap = conn.get_modifier_mapping()?.reply()?;
+                let kpm = modmap.keycodes_per_modifier() as usize;
+                let shift_kc = modmap
+                    .keycodes
+                    .get(..kpm)
+                    .and_then(|s| s.iter().copied().find(|&k| k != 0))
+                    .unwrap_or(50);
+                let mut dispatched_any = false;
+                for chunk in &chunks {
+                    let chunk_result = type_text_with_preflight(
+                        chunk,
+                        &mapping,
+                        |ch, mapping| {
+                            keycode_for_keysym(&conn, mapping, keysym_for_char(ch), &ch.to_string())
+                        },
+                        |keycode, needs_shift| {
+                            user_input::checkpoint()?;
+                            if let Some(barrier) = &barrier {
+                                barrier.check_focus()?;
+                            }
+                            keymap_barrier::dispatch(|| {
+                                dispatched_any = true;
+                                if needs_shift {
+                                    conn.xtest_fake_input(
+                                        KEY_PRESS_EVENT,
+                                        shift_kc,
+                                        0,
+                                        x11rb::NONE,
+                                        0,
+                                        0,
+                                        0,
+                                    )?;
+                                }
+                                conn.xtest_fake_input(
+                                    KEY_PRESS_EVENT,
+                                    keycode,
+                                    0,
+                                    x11rb::NONE,
+                                    0,
+                                    0,
+                                    0,
+                                )?;
+                                conn.xtest_fake_input(
+                                    KEY_RELEASE_EVENT,
+                                    keycode,
+                                    0,
+                                    x11rb::NONE,
+                                    0,
+                                    0,
+                                    0,
+                                )?;
+                                if needs_shift {
+                                    conn.xtest_fake_input(
+                                        KEY_RELEASE_EVENT,
+                                        shift_kc,
+                                        0,
+                                        x11rb::NONE,
+                                        0,
+                                        0,
+                                        0,
+                                    )?;
+                                }
+                                conn.flush()?;
+                                sleep(Duration::from_millis(KEY_DELAY_MS));
+                                Ok(())
+                            })
+                        },
+                        || {
+                            conn.get_input_focus()?.reply()?;
+                            if let Some(barrier) = &barrier {
+                                barrier.wait()?;
+                            }
+                            Ok(())
+                        },
+                    );
+                    match chunk_result {
+                        Ok(_guards) => {}
+                        Err(err) => {
+                            if dispatched_any && !keymap_barrier::delivery_is_unconfirmed(&err) {
+                                return Err(keymap_barrier::unconfirmed(format!("{err:#}")));
+                            }
+                            return Err(err);
+                        }
+                    }
                 }
-                conn.xtest_fake_input(KEY_PRESS_EVENT, keycode, 0, x11rb::NONE, 0, 0, 0)?;
-                conn.xtest_fake_input(KEY_RELEASE_EVENT, keycode, 0, x11rb::NONE, 0, 0, 0)?;
-                if needs_shift {
-                    conn.xtest_fake_input(KEY_RELEASE_EVENT, shift_kc, 0, x11rb::NONE, 0, 0, 0)?;
-                }
-                conn.flush()?;
-                sleep(Duration::from_millis(KEY_DELAY_MS));
-                Ok(())
-            })
-        },
-        || {
-            conn.get_input_focus()?.reply()?;
-            if let Some(barrier) = &barrier {
-                barrier.wait()?;
+                return Ok(());
             }
-            Ok(())
-        },
-    )?;
+            (None, _) => Some((
+                "no spare X11 keycodes available for unmapped characters".to_owned(),
+                is_focused_window_terminal(&conn),
+            )),
+            (Some(_), Err(barrier_err)) => Some((
+                format!("{barrier_err:#}"),
+                is_focused_window_terminal(&conn),
+            )),
+        }
+    };
+
+    if let Some((reason, is_terminal)) = fallback {
+        paste_text_xtest_already_focused(text, is_terminal).map_err(|paste_err| {
+            anyhow!("{reason}; clipboard paste fallback also failed: {paste_err:#}")
+        })?;
+    }
     Ok(())
 }
 
@@ -4136,6 +4337,13 @@ fn char_to_keycode_shift(mapping: &GetKeyboardMappingReply, keysym: u32) -> Opti
 /// press_key terminal short-circuit gate) can test key identity against
 /// this canonical mapping instead of a local string comparison.
 pub(crate) fn key_name_to_keysym(key: &str) -> Result<u32> {
+    // Handle single Unicode scalars before lowercasing so uppercase ASCII
+    // letters ("A" vs "a") preserve their case and non-ASCII single characters
+    // map to their Latin-1 or Unicode X11 keysym.
+    let mut chars = key.chars();
+    if let (Some(ch), None) = (chars.next(), chars.next()) {
+        return Ok(keysym_for_char(ch));
+    }
     // Common X11 keysym names.
     let keysym: u32 = match key.to_lowercase().as_str() {
         "return" | "enter" => 0xFF0D,
@@ -4149,10 +4357,10 @@ pub(crate) fn key_name_to_keysym(key: &str) -> Result<u32> {
         "end" => 0xFF57,
         "pageup" | "pgup" | "page_up" => 0xFF55,
         "pagedown" | "pgdn" | "page_down" => 0xFF56,
-        "up" => 0xFF52,
-        "down" => 0xFF54,
-        "left" => 0xFF51,
-        "right" => 0xFF53,
+        "up" | "arrowup" | "arrow_up" => 0xFF52,
+        "down" | "arrowdown" | "arrow_down" => 0xFF54,
+        "left" | "arrowleft" | "arrow_left" => 0xFF51,
+        "right" | "arrowright" | "arrow_right" => 0xFF53,
         "f1" => 0xFFBE,
         "f2" => 0xFFBF,
         "f3" => 0xFFC0,
@@ -4171,7 +4379,8 @@ pub(crate) fn key_name_to_keysym(key: &str) -> Result<u32> {
         "super" | "meta" | "win" | "cmd" => 0xFFEB,
         "capslock" => 0xFFE5,
         "numlock" => 0xFF7F,
-        // Common X keysym names for punctuation. The single-char branch below
+        "printscreen" | "print_screen" | "print" | "sys_req" => 0xFF61,
+        // Common X keysym names for punctuation. The single-char branch above
         // already resolves the literal glyph ("+", "=", "*", "/"), but callers
         // that speak the X keysym-name vocabulary may pass the spelled-out name.
         // For the ASCII range the keysym value equals the codepoint.
@@ -4188,7 +4397,9 @@ pub(crate) fn key_name_to_keysym(key: &str) -> Result<u32> {
         "underscore" => 0x5F,
         "parenleft" => 0x28,
         "parenright" => 0x29,
-        s if s.len() == 1 => s.chars().next().unwrap() as u32,
+        "grave" | "backquote" | "backtick" => 0x60,
+        "bracketleft" => 0x5B,
+        "bracketright" => 0x5D,
         _ => anyhow::bail!("Unknown key: {key}"),
     };
     Ok(keysym)
@@ -4483,6 +4694,50 @@ mod key_name_alias_tests {
         assert_eq!(
             key_name_to_keysym("cmd").unwrap(),
             key_name_to_keysym("super").unwrap()
+        );
+        // DOM-style Arrow* aliases, punctuation, PrintScreen, case preservation,
+        // and single Unicode scalars.
+        assert_eq!(key_name_to_keysym("ArrowUp").unwrap(), 0xFF52);
+        assert_eq!(key_name_to_keysym("arrowdown").unwrap(), 0xFF54);
+        assert_eq!(key_name_to_keysym("ArrowLeft").unwrap(), 0xFF51);
+        assert_eq!(key_name_to_keysym("arrowright").unwrap(), 0xFF53);
+        assert_eq!(key_name_to_keysym("grave").unwrap(), 0x60);
+        assert_eq!(key_name_to_keysym("bracketleft").unwrap(), 0x5B);
+        assert_eq!(key_name_to_keysym("bracketright").unwrap(), 0x5D);
+        assert_eq!(key_name_to_keysym("PrintScreen").unwrap(), 0xFF61);
+        assert_eq!(key_name_to_keysym("A").unwrap(), 'A' as u32);
+        assert_eq!(key_name_to_keysym("a").unwrap(), 'a' as u32);
+        assert_eq!(key_name_to_keysym("é").unwrap(), 'é' as u32);
+        assert_eq!(
+            key_name_to_keysym("你").unwrap(),
+            0x0100_0000 | ('你' as u32)
+        );
+    }
+
+    #[test]
+    fn chunk_text_splits_unmapped_chars_to_available_spare_keycodes() {
+        let two_spares = GetKeyboardMappingReply {
+            keysyms_per_keycode: 2,
+            sequence: 0,
+            keysyms: vec!['a' as u32, 'A' as u32, 0, 0, 0, 0],
+        };
+        assert_eq!(
+            super::chunk_text_for_spare_keycodes("a你好你世界A", &two_spares),
+            Some(vec!["a你好你".to_owned(), "世界A".to_owned()])
+        );
+
+        let no_spares = GetKeyboardMappingReply {
+            keysyms_per_keycode: 2,
+            sequence: 0,
+            keysyms: vec!['a' as u32, 'A' as u32],
+        };
+        assert_eq!(
+            super::chunk_text_for_spare_keycodes("aA", &no_spares),
+            Some(vec!["aA".to_owned()])
+        );
+        assert_eq!(
+            super::chunk_text_for_spare_keycodes("a你", &no_spares),
+            None
         );
     }
 }

@@ -15,16 +15,19 @@ pub mod cache;
 pub mod native;
 pub(crate) mod projection;
 pub mod revision;
-pub use cache::ElementCache;
-pub use native::ensure_listener_active;
+pub use cache::{ElementCache, ElementRefetchSignature};
+pub use native::{
+    ensure_listener_active, is_stale_atspi_error, scroll_element_into_view,
+    select_text_in_element, RefetchContext, StaleAtspiElement, OBSERVATION_WALK_BUDGET,
+};
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct AtspiIdentity {
     pub unique_owner: String,
     pub object_path: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct AtspiNode {
     pub element_index: Option<usize>,
     pub role: String,
@@ -52,6 +55,25 @@ pub struct AtspiNode {
     /// web content. Browser-owned consent UI must never match such nodes.
     pub in_web_content: bool,
     pub identity: Option<AtspiIdentity>,
+    /// Expand/collapse state when the node advertises `State::Expandable` or
+    /// `State::Expanded`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expanded: Option<bool>,
+    /// Semantic accessible identifier (`Accessible.GetAttributes()["id"]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accessible_id: Option<String>,
+    /// ARIA role (`Accessible.GetAttributes()["xml-roles"]`, first token).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aria_role: Option<String>,
+    /// Document URL (`Document.GetAttributes()["DocURL" | "URI"]`) on document roles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Numeric range minimum (`Value.MinimumValue`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_value: Option<f64>,
+    /// Numeric range maximum (`Value.MaximumValue`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_value: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +122,38 @@ impl AtspiTreeResult {
     }
 }
 
+/// Configuration for [`walk_tree_with_options`].
+#[derive(Clone, Debug)]
+pub struct WalkOptions {
+    pub max_elements: Option<usize>,
+    pub max_depth: Option<usize>,
+    pub timeout: std::time::Duration,
+    /// Optional outer readiness deadline (`AX_READINESS_BUDGET`) for cold-start
+    /// retries. When `Some`, retries both `Ok(None)` and root-only
+    /// (`nodes.len() <= 1`) trees with bounded 50–100ms backoff until the
+    /// deadline expires.
+    pub readiness_deadline: Option<std::time::Instant>,
+    /// When true (`app-tree-v1` / `app_context` mode):
+    /// - skips the 2nd full-tree `element_bounds_for_visited` pass (bounds are
+    ///   resolved directly via `AtspiIdentity` on demand),
+    /// - runs full projection (wrapper collapse, split-text merging, dedup),
+    /// - promotes surviving live non-Window/non-Frame nodes (excluding disabled
+    ///   menu items) to contiguous top-down indices `0..k`.
+    pub app_context: bool,
+}
+
+impl Default for WalkOptions {
+    fn default() -> Self {
+        Self {
+            max_elements: None,
+            max_depth: None,
+            timeout: native::OBSERVATION_WALK_BUDGET,
+            readiness_deadline: None,
+            app_context: false,
+        }
+    }
+}
+
 /// Walk the AT-SPI tree for a window identified by (pid, xid).
 /// Falls back to a minimal X11 property tree if AT-SPI is unavailable.
 pub fn walk_tree(pid: u32, xid: u64, query: Option<&str>) -> AtspiTreeResult {
@@ -108,8 +162,7 @@ pub fn walk_tree(pid: u32, xid: u64, query: Option<&str>) -> AtspiTreeResult {
 
 /// Walk the AT-SPI tree with caller-supplied caps. `None` for either cap
 /// means "use the walker's built-in default" (5 000 nodes; unlimited depth).
-/// Issue #22865: caps protect against Electron / large web apps that
-/// produce 10k+ element trees and blow context windows.
+/// Defaults to the 5 000 ms [`OBSERVATION_WALK_BUDGET`].
 pub fn walk_tree_bounded(
     pid: u32,
     xid: u64,
@@ -117,7 +170,14 @@ pub fn walk_tree_bounded(
     max_elements: Option<usize>,
     max_depth: Option<usize>,
 ) -> AtspiTreeResult {
-    walk_tree_bounded_with_timeout(pid, xid, query, max_elements, max_depth, native::OP_TIMEOUT)
+    walk_tree_bounded_with_timeout(
+        pid,
+        xid,
+        query,
+        max_elements,
+        max_depth,
+        native::OBSERVATION_WALK_BUDGET,
+    )
 }
 
 pub fn walk_tree_bounded_with_timeout(
@@ -128,20 +188,64 @@ pub fn walk_tree_bounded_with_timeout(
     max_depth: Option<usize>,
     timeout: std::time::Duration,
 ) -> AtspiTreeResult {
+    walk_tree_with_options(
+        pid,
+        xid,
+        query,
+        WalkOptions {
+            max_elements,
+            max_depth,
+            timeout,
+            readiness_deadline: None,
+            app_context: false,
+        },
+    )
+}
+
+pub fn walk_tree_with_options(
+    pid: u32,
+    xid: u64,
+    query: Option<&str>,
+    options: WalkOptions,
+) -> AtspiTreeResult {
     let mut native_failure = None;
-    match walk_with_cold_start_retries(timeout, |remaining| {
-        native::walk_tree_bounded_with_timeout(pid, xid, max_elements, max_depth, remaining)
-    }) {
-        Ok(Some(walked)) if !walked.markdown.is_empty() => {
-            let md = if let Some(q) = query {
-                filter_tree(&walked.markdown, q)
+    let include_bounds = !options.app_context;
+    match walk_with_cold_start_retries_until(
+        options.timeout,
+        options.readiness_deadline,
+        |remaining| {
+            native::walk_tree_bounded_with_options(
+                pid,
+                xid,
+                options.max_elements,
+                options.max_depth,
+                remaining,
+                include_bounds,
+            )
+        },
+    ) {
+        Ok(Some(walked)) if !walked.markdown.is_empty() || !walked.nodes.is_empty() => {
+            let (nodes, raw_md, bounds) = if options.app_context {
+                let projected = projection::project_app_nodes(walked.nodes);
+                let md = projection::render_app_tree(&projected);
+                (projected, md, Vec::new())
+            } else if walked.markdown.is_empty() {
+                // Legacy path treats empty markdown as unavailable and falls back to X11.
+                let mut fallback = walk_via_x11_properties(xid, query);
+                fallback.degraded_reason = None;
+                return fallback;
             } else {
-                walked.markdown
+                (walked.nodes, walked.markdown, walked.bounds)
+            };
+            let md = if let Some(q) = query {
+                filter_tree(&raw_md, q)
+            } else {
+                raw_md
             };
             return AtspiTreeResult {
                 tree_markdown: md,
-                nodes: walked.nodes,
-                bounds: walked.bounds,
+                nodes,
+                bounds,
                 trusted: true,
                 degraded_reason: None,
                 window_scoped: walked.window_scoped,
@@ -161,15 +265,64 @@ pub fn walk_tree_bounded_with_timeout(
     fallback
 }
 
+#[allow(dead_code)]
 fn walk_with_cold_start_retries(
     timeout: std::time::Duration,
+    walk: impl FnMut(std::time::Duration) -> Result<Option<native::WalkedTree>>,
+) -> Result<Option<native::WalkedTree>> {
+    walk_with_cold_start_retries_until(timeout, None, walk)
+}
+
+/// Drive a tree walk with cold-start retries.
+///
+/// - When `readiness_deadline` is `Some(deadline)` (e.g. `AX_READINESS_BUDGET`),
+///   retries BOTH `Ok(None)` and root-only (`nodes.len() <= 1` or empty
+///   markdown) results with bounded 50–100ms backoff until the readiness
+///   deadline (or overall walk budget) expires.
+/// - When `readiness_deadline` is `None`, preserves the bounded 4-attempt
+///   cold-root retry for complete root-only trees.
+fn walk_with_cold_start_retries_until(
+    timeout: std::time::Duration,
+    readiness_deadline: Option<std::time::Instant>,
     mut walk: impl FnMut(std::time::Duration) -> Result<Option<native::WalkedTree>>,
 ) -> Result<Option<native::WalkedTree>> {
+    let walk_deadline = std::time::Instant::now() + timeout;
+    if let Some(readiness) = readiness_deadline {
+        let mut attempt = 0usize;
+        loop {
+            let now = std::time::Instant::now();
+            let result = walk(walk_deadline.saturating_duration_since(now))?;
+            let retry = match result.as_ref() {
+                None => true,
+                Some(walked) => walked.nodes.len() <= 1 || walked.markdown.is_empty(),
+            };
+            let now = std::time::Instant::now();
+            let effective_deadline = readiness.min(walk_deadline);
+            if !retry || now >= effective_deadline {
+                return Ok(result);
+            }
+            let backoff_ms = match attempt {
+                0 => 50,
+                1 => 75,
+                _ => 100,
+            };
+            let remaining = effective_deadline.saturating_duration_since(now);
+            let sleep_for = std::time::Duration::from_millis(backoff_ms).min(remaining);
+            if sleep_for.is_zero() {
+                return Ok(result);
+            }
+            std::thread::sleep(sleep_for);
+            attempt += 1;
+            if std::time::Instant::now() >= walk_deadline {
+                return Ok(result);
+            }
+        }
+    }
+
     const MAX_ATTEMPTS: usize = 4;
     const BACKOFF: std::time::Duration = std::time::Duration::from_millis(150);
-    let deadline = std::time::Instant::now() + timeout;
     for attempt in 0..MAX_ATTEMPTS {
-        let result = walk(deadline.saturating_duration_since(std::time::Instant::now()))?;
+        let result = walk(walk_deadline.saturating_duration_since(std::time::Instant::now()))?;
         // Qt/GTK can register a complete but root-only tree on cold launch.
         // Retry only that lazy-registration case, sharing the snapshot budget.
         // Incomplete reads must reach the caller, not multiply its own retries.
@@ -178,12 +331,12 @@ fn walk_with_cold_start_retries(
         });
         if !retry
             || attempt == MAX_ATTEMPTS - 1
-            || deadline.saturating_duration_since(std::time::Instant::now()) <= BACKOFF
+            || walk_deadline.saturating_duration_since(std::time::Instant::now()) <= BACKOFF
         {
             return Ok(result);
         }
         std::thread::sleep(BACKOFF);
-        if std::time::Instant::now() >= deadline {
+        if std::time::Instant::now() >= walk_deadline {
             return Ok(result);
         }
     }
@@ -368,11 +521,6 @@ fn walk_via_x11_properties(xid: u64, query: Option<&str>) -> AtspiTreeResult {
         } else {
             Some(title.clone())
         },
-        value: None,
-        checked: None,
-        enabled: None,
-        selected: None,
-        focused: None,
         description: if wm_class.is_empty() {
             None
         } else {
@@ -380,10 +528,7 @@ fn walk_via_x11_properties(xid: u64, query: Option<&str>) -> AtspiTreeResult {
         },
         actions: vec!["activate".into()],
         element_key: xid,
-        depth: 0,
-        parent_element_index: None,
-        in_web_content: false,
-        identity: None,
+        ..Default::default()
     };
     md.push_str(&format!(
         "- [0] window \"{}\" [actions=[activate]]\n",
@@ -455,10 +600,11 @@ pub(crate) fn format_revision_body(node: &AtspiNode) -> String {
             serde_json::to_string(&secondary).expect("string actions serialize")
         ));
     }
-    if node.in_web_content {
-        fields.push("in_web_content=true".into());
-    }
     fields.join(" ")
+}
+
+pub(crate) fn format_app_revision_body(node: &AtspiNode) -> String {
+    projection::format_app_body(node)
 }
 
 fn get_x11_title(conn: &x11rb::rust_connection::RustConnection, window: u32) -> Option<String> {
@@ -557,19 +703,8 @@ mod retry_tests {
                 .map(|index| AtspiNode {
                     element_index: Some(index),
                     role: "frame".into(),
-                    name: None,
-                    value: None,
-                    checked: None,
-                    enabled: None,
-                    selected: None,
-                    focused: None,
-                    description: None,
-                    actions: Vec::new(),
                     element_key: index as u64,
-                    depth: 0,
-                    parent_element_index: None,
-                    in_web_content: false,
-                    identity: None,
+                    ..Default::default()
                 })
                 .collect(),
             bounds: Vec::new(),
@@ -665,5 +800,44 @@ mod retry_tests {
         .unwrap();
         assert_eq!(calls, 1);
         assert_eq!(result.markdown, "root");
+    }
+
+    #[test]
+    fn readiness_deadline_retries_both_none_and_single_node_until_ready() {
+        let mut calls = 0usize;
+        let deadline = std::time::Instant::now() + Duration::from_millis(600);
+        let result = walk_with_cold_start_retries_until(
+            native::OBSERVATION_WALK_BUDGET,
+            Some(deadline),
+            |_| {
+                calls += 1;
+                match calls {
+                    1 => Ok(None),
+                    2 => Ok(Some(tree(1, true))),
+                    _ => Ok(Some(tree(3, true))),
+                }
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(calls, 3);
+        assert_eq!(result.nodes.len(), 3);
+    }
+
+    #[test]
+    fn readiness_deadline_stops_after_expiry_on_persistent_none() {
+        let mut calls = 0usize;
+        let deadline = std::time::Instant::now() + Duration::from_millis(120);
+        let result = walk_with_cold_start_retries_until(
+            native::OBSERVATION_WALK_BUDGET,
+            Some(deadline),
+            |_| {
+                calls += 1;
+                Ok(None)
+            },
+        )
+        .unwrap();
+        assert!(result.is_none());
+        assert!(calls >= 2);
     }
 }

@@ -19,9 +19,13 @@ pub struct InstalledApp {
     /// E.g. `org.gnome.Calculator.desktop` → `org.gnome.Calculator`;
     /// `kde4/konqbrowser.desktop` → `kde4-konqbrowser`.
     pub bundle_id: String,
-    /// Path the launcher would run — the unexpanded first token of `Exec=`
-    /// (field codes like `%U`, `%f` stripped). Pass to `launch_app(launch_path=...)`.
+    /// Path the launcher would run — `Exec=` with XDG field codes (`%U`, `%f`,
+    /// etc.) stripped and `%%` unescaped to `%`. Pass to
+    /// `launch_app(launch_path=...)`.
     pub launch_path: String,
+    /// Optional `StartupWMClass=` from `[Desktop Entry]` used to correlate
+    /// running X11 windows with their installed `.desktop` launcher.
+    pub startup_wm_class: Option<String>,
     /// RFC3339 timestamp from the `.desktop` file's filesystem mtime, or
     /// `None` if the metadata could not be read.
     pub last_used: Option<String>,
@@ -30,23 +34,21 @@ pub struct InstalledApp {
 /// Return every visible application installed on the system.
 ///
 /// Filters out entries with `NoDisplay=true`, `Hidden=true`, or `Type!=Application`.
-/// XDG search order: `$XDG_DATA_HOME/applications` (defaults to
-/// `~/.local/share/applications`), then each `$XDG_DATA_DIRS` entry's
-/// `applications/` subdir (defaults to
-/// `/usr/local/share/applications:/usr/share/applications`).
+/// Recurses subdirectories of each XDG `applications/` root per the Desktop
+/// Entry Specification, and includes standard Flatpak and Snap export
+/// directories when absent from `XDG_DATA_DIRS`.
 pub fn list_installed_apps() -> Vec<InstalledApp> {
+    list_installed_apps_in_roots(&xdg_application_dirs())
+}
+
+fn list_installed_apps_in_roots(roots: &[PathBuf]) -> Vec<InstalledApp> {
     let mut seen: std::collections::HashMap<String, InstalledApp> =
         std::collections::HashMap::new();
-    for root in xdg_application_dirs() {
-        let Ok(entries) = fs::read_dir(&root) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
-                continue;
-            }
-            let id = desktop_file_id(&root, &path);
+    for root in roots {
+        let mut desktop_files = Vec::new();
+        collect_desktop_files(root, 0, &mut desktop_files);
+        for path in desktop_files {
+            let id = desktop_file_id(root, &path);
             if id.is_empty() {
                 continue;
             }
@@ -65,25 +67,80 @@ pub fn list_installed_apps() -> Vec<InstalledApp> {
     out
 }
 
-/// Build the search-path list per the XDG Base Directory Specification.
-fn xdg_application_dirs() -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let home = std::env::var("HOME").unwrap_or_default();
-    let xdg_data_home = std::env::var("XDG_DATA_HOME").unwrap_or_else(|_| {
-        if home.is_empty() {
-            String::new()
-        } else {
-            format!("{home}/.local/share")
+fn collect_desktop_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 8 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            collect_desktop_files(&path, depth + 1, out);
+        } else if file_type.is_symlink() {
+            // Follow file symlinks (used by Flatpak and Snap exports) while
+            // skipping directory symlinks to prevent traversal cycles.
+            if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("desktop") {
+                out.push(path);
+            }
+        } else if path.extension().and_then(|e| e.to_str()) == Some("desktop") {
+            out.push(path);
         }
-    });
-    if !xdg_data_home.is_empty() {
-        out.push(PathBuf::from(format!("{xdg_data_home}/applications")));
     }
-    let xdg_data_dirs =
-        std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".to_owned());
-    for d in xdg_data_dirs.split(':').filter(|s| !s.is_empty()) {
-        out.push(PathBuf::from(format!("{d}/applications")));
+}
+
+/// Build the search-path list per the XDG Base Directory Specification, plus
+/// standard Flatpak and Snap desktop directories when not already present.
+fn xdg_application_dirs() -> Vec<PathBuf> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let xdg_data_home = std::env::var("XDG_DATA_HOME").ok();
+    let xdg_data_dirs = std::env::var("XDG_DATA_DIRS").ok();
+    xdg_application_dirs_from(&home, xdg_data_home.as_deref(), xdg_data_dirs.as_deref())
+}
+
+fn xdg_application_dirs_from(
+    home: &str,
+    xdg_data_home: Option<&str>,
+    xdg_data_dirs: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    };
+
+    let data_home = xdg_data_home
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if home.is_empty() {
+                String::new()
+            } else {
+                format!("{home}/.local/share")
+            }
+        });
+    if !data_home.is_empty() {
+        push_unique(PathBuf::from(format!("{data_home}/applications")));
     }
+    if !home.is_empty() {
+        push_unique(PathBuf::from(format!(
+            "{home}/.local/share/flatpak/exports/share/applications"
+        )));
+    }
+    let data_dirs = xdg_data_dirs
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/usr/local/share:/usr/share");
+    for d in data_dirs.split(':').filter(|s| !s.is_empty()) {
+        let trimmed = d.trim_end_matches('/');
+        push_unique(PathBuf::from(format!("{trimmed}/applications")));
+    }
+    push_unique(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
+    push_unique(PathBuf::from("/var/lib/snapd/desktop/applications"));
     out
 }
 
@@ -142,6 +199,9 @@ fn parse_desktop_file(path: &Path, bundle_id: &str) -> Option<InstalledApp> {
         return None;
     }
     let bundle_id = bundle_id.to_owned();
+    let startup_wm_class = string_key(&entry, "StartupWMClass")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
 
     let last_used = fs::metadata(path)
         .ok()
@@ -153,6 +213,7 @@ fn parse_desktop_file(path: &Path, bundle_id: &str) -> Option<InstalledApp> {
         name,
         bundle_id,
         launch_path,
+        startup_wm_class,
         last_used,
     })
 }
@@ -220,22 +281,105 @@ fn bool_key(section: &str, key: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Strip XDG `Exec=` field codes (`%f`, `%F`, `%u`, `%U`, `%i`, `%c`, `%k`)
-/// and return only the program token. We deliberately don't try to honor
-/// quoted argv reconstruction — the caller passes the result to
-/// `launch_app(launch_path=...)`, which spawns it through `sh -c`.
+/// Strip XDG `Exec=` field codes (`%f`, `%F`, `%u`, `%U`, `%i`, `%c`, `%k`),
+/// while preserving literal `%` characters written as `%%`.
 fn strip_exec_field_codes(exec: &str) -> String {
     let mut out = String::with_capacity(exec.len());
     let mut chars = exec.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '%' {
-            // Consume the field-code letter, drop both.
-            chars.next();
+            if chars.peek() == Some(&'%') {
+                chars.next();
+                out.push('%');
+            } else {
+                // Consume the field-code letter, drop both.
+                chars.next();
+            }
             continue;
         }
         out.push(c);
     }
     out.trim().to_owned()
+}
+
+/// Split an XDG `Exec=` command string into argv tokens, honoring single
+/// quotes, double quotes, and backslash escapes.
+pub fn parse_xdg_exec_command(exec: &str) -> Vec<String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Quote {
+        None,
+        Single,
+        Double,
+    }
+
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote = Quote::None;
+    let mut chars = exec.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match quote {
+            Quote::None => match c {
+                c if c.is_whitespace() => {
+                    if in_token {
+                        args.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                '\'' => {
+                    in_token = true;
+                    quote = Quote::Single;
+                }
+                '"' => {
+                    in_token = true;
+                    quote = Quote::Double;
+                }
+                '\\' => {
+                    in_token = true;
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    } else {
+                        current.push('\\');
+                    }
+                }
+                other => {
+                    in_token = true;
+                    current.push(other);
+                }
+            },
+            Quote::Single => {
+                if c == '\'' {
+                    quote = Quote::None;
+                } else {
+                    current.push(c);
+                }
+            }
+            Quote::Double => match c {
+                '"' => {
+                    quote = Quote::None;
+                }
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        if matches!(next, '"' | '\\' | '$' | '`') {
+                            current.push(next);
+                        } else {
+                            current.push('\\');
+                            current.push(next);
+                        }
+                    } else {
+                        current.push('\\');
+                    }
+                }
+                other => current.push(other),
+            },
+        }
+    }
+
+    if in_token {
+        args.push(current);
+    }
+    args
 }
 
 /// Format Unix epoch seconds as `YYYY-MM-DDTHH:MM:SSZ` (UTC).
@@ -276,6 +420,85 @@ mod tests {
             "/usr/bin/gedit"
         );
         assert_eq!(strip_exec_field_codes("xterm -e %F"), "xterm -e");
+        assert_eq!(
+            strip_exec_field_codes("env RATIO=100%% /usr/bin/app %U"),
+            "env RATIO=100% /usr/bin/app"
+        );
+    }
+
+    #[test]
+    fn parses_startup_wm_class_and_nested_desktop_entries() {
+        let root = std::env::temp_dir().join(format!(
+            "cua-driver-rs-nested-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let nested = root.join("kde4");
+        std::fs::create_dir_all(&nested).unwrap();
+        let path = nested.join("konqbrowser.desktop");
+        std::fs::write(
+            &path,
+            "[Desktop Entry]\nType=Application\nName=Konqueror\nExec=/usr/bin/konqueror %U\nStartupWMClass=konqueror\n",
+        )
+        .unwrap();
+
+        let apps = list_installed_apps_in_roots(std::slice::from_ref(&root));
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].bundle_id, "kde4-konqbrowser");
+        assert_eq!(apps[0].name, "Konqueror");
+        assert_eq!(apps[0].startup_wm_class.as_deref(), Some("konqueror"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn xdg_dirs_include_flatpak_and_snap_without_duplicates() {
+        let dirs =
+            xdg_application_dirs_from("/home/alice", None, Some("/usr/local/share:/usr/share"));
+        assert!(dirs.contains(&PathBuf::from("/home/alice/.local/share/applications")));
+        assert!(dirs.contains(&PathBuf::from(
+            "/home/alice/.local/share/flatpak/exports/share/applications"
+        )));
+        assert!(dirs.contains(&PathBuf::from(
+            "/var/lib/flatpak/exports/share/applications"
+        )));
+        assert!(dirs.contains(&PathBuf::from("/var/lib/snapd/desktop/applications")));
+
+        // No duplicates when Flatpak is already present in XDG_DATA_DIRS.
+        let deduped = xdg_application_dirs_from(
+            "/home/alice",
+            None,
+            Some("/var/lib/flatpak/exports/share:/usr/share"),
+        );
+        assert_eq!(
+            deduped
+                .iter()
+                .filter(|d| *d == Path::new("/var/lib/flatpak/exports/share/applications"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn parse_xdg_exec_command_handles_quotes_and_escapes() {
+        assert_eq!(
+            parse_xdg_exec_command(r#""/opt/My App/my app" --title "hello \"world\"" --empty """#),
+            vec![
+                "/opt/My App/my app",
+                "--title",
+                "hello \"world\"",
+                "--empty",
+                ""
+            ]
+        );
+        assert_eq!(
+            parse_xdg_exec_command("sh -c 'echo \"hi there\"'"),
+            vec!["sh", "-c", "echo \"hi there\""]
+        );
+        assert_eq!(
+            parse_xdg_exec_command(r#"/usr/bin/my\ app --path=a\ b"#),
+            vec!["/usr/bin/my app", "--path=a b"]
+        );
+        assert!(parse_xdg_exec_command("   ").is_empty());
     }
 
     #[test]

@@ -20,22 +20,145 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 use atspi::proxy::accessible::AccessibleProxy;
 use atspi::proxy::proxy_ext::ProxyExt;
-use atspi::{CoordType, Interface, State, StateSet};
+use atspi::{CoordType, Interface, ScrollType, State, StateSet};
 use atspi_connection::AccessibilityConnection;
 
+use super::cache::ElementRefetchSignature;
 use super::{AtspiIdentity, AtspiNode};
 
 /// Per-call D-Bus timeout: a single unresponsive accessible (common in large,
 /// lazily-built trees like Chromium's) must not stall the whole walk.
 const CALL_TIMEOUT: Duration = Duration::from_secs(3);
-/// Overall budget for one tree walk / operation.
+/// Default cooperative walk budget matching macOS/Windows `ObservationWalkBudget`.
+pub const OBSERVATION_WALK_BUDGET: Duration = Duration::from_secs(5);
+/// Overall backstop budget for one operation.
 pub(super) const OP_TIMEOUT: Duration = Duration::from_secs(25);
+/// Bounded budget for a dual-unique live stale-element refetch walk.
+const REFETCH_BUDGET: Duration = Duration::from_millis(1500);
+/// Maximum child count for single-RT `Accessible.GetChildren` batching on
+/// non-`ManagesDescendants` containers before falling back to incremental
+/// `GetChildAtIndex` cursors.
+const GET_CHILDREN_BATCH_LIMIT: i32 = 512;
+/// Post-write readback polling count and interval for `set_value`.
+const SET_VALUE_POLL_ATTEMPTS: usize = 5;
+const SET_VALUE_POLL_INTERVAL: Duration = Duration::from_millis(40);
 /// Startup may run before `serve` binds its socket or MCP reads stdin. A
 /// reachable but wedged accessibility bus must not hold either entry point
 /// forever. The worker is deliberately left running after this readiness
 /// budget so a late registry reply can still establish the process-lifetime
 /// listener.
 const LISTENER_STARTUP_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Typed error indicating that a cached `AtspiIdentity` is no longer live on
+/// the accessibility bus (or could not be uniquely refetched).
+#[derive(Debug)]
+pub struct StaleAtspiElement(pub String);
+
+impl std::fmt::Display for StaleAtspiElement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StaleAtspiElement {}
+
+fn is_stale_dbus_name(text: &str) -> bool {
+    text.contains("UnknownObject")
+        || text.contains("UnknownInterface")
+        || text.contains("ServiceUnknown")
+        || text.contains("NameHasNoOwner")
+}
+
+fn is_dbus_stale_fdo_error(err: &atspi::zbus::fdo::Error) -> bool {
+    matches!(
+        err,
+        atspi::zbus::fdo::Error::UnknownObject(_)
+            | atspi::zbus::fdo::Error::UnknownInterface(_)
+            | atspi::zbus::fdo::Error::ServiceUnknown(_)
+            | atspi::zbus::fdo::Error::NameHasNoOwner(_)
+    )
+}
+
+fn is_dbus_stale_zbus_error(err: &atspi::zbus::Error) -> bool {
+    match err {
+        atspi::zbus::Error::MethodError(name, _, _) => is_stale_dbus_name(name.as_str()),
+        atspi::zbus::Error::FDO(fdo) => is_dbus_stale_fdo_error(fdo),
+        _ => is_stale_dbus_name(&err.to_string()),
+    }
+}
+
+fn is_dbus_transport_zbus_error(err: &atspi::zbus::Error) -> bool {
+    if is_dbus_stale_zbus_error(err) {
+        return false;
+    }
+    if matches!(err, atspi::zbus::Error::InputOutput(_)) {
+        return true;
+    }
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("disconnected")
+        || lower.contains("connection closed")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("noserver")
+        || lower.contains("socket")
+}
+
+fn is_dbus_transport_anyhow(err: &anyhow::Error) -> bool {
+    if is_stale_atspi_error(err) {
+        return false;
+    }
+    for cause in err.chain() {
+        if let Some(zerr) = cause.downcast_ref::<atspi::zbus::Error>() {
+            if is_dbus_transport_zbus_error(zerr) {
+                return true;
+            }
+        }
+        let lower = cause.to_string().to_ascii_lowercase();
+        if lower.contains("disconnected")
+            || lower.contains("connection closed")
+            || lower.contains("broken pipe")
+            || lower.contains("unexpected eof")
+            || lower.contains("org.freedesktop.dbus.error.noserver")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `err` represents a stale AT-SPI element — either a
+/// typed [`StaleAtspiElement`] or a D-Bus `UnknownObject`, `UnknownInterface`,
+/// or `ServiceUnknown` error anywhere in the error chain.
+pub fn is_stale_atspi_error(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if cause.downcast_ref::<StaleAtspiElement>().is_some() {
+            return true;
+        }
+        if let Some(zerr) = cause.downcast_ref::<atspi::zbus::Error>() {
+            if is_dbus_stale_zbus_error(zerr) {
+                return true;
+            }
+        }
+        if let Some(fdo) = cause.downcast_ref::<atspi::zbus::fdo::Error>() {
+            if is_dbus_stale_fdo_error(fdo) {
+                return true;
+            }
+        }
+        if is_stale_dbus_name(&cause.to_string()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Optional window-scoped refetch context passed to direct-identity operations
+/// so stale D-Bus objects can recover ONLY when their structural signature is
+/// unique in both the cached snapshot and a bounded live walk.
+#[derive(Clone, Debug, Default)]
+pub struct RefetchContext {
+    pub xid: u64,
+    pub unique_signature: Option<ElementRefetchSignature>,
+}
 
 /// Run `fut` with [`CALL_TIMEOUT`]; `None` on timeout so the caller can skip
 /// the node and keep walking rather than blocking forever.
@@ -118,31 +241,225 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
+            .worker_threads(4)
             .enable_all()
             .build()
             .expect("build AT-SPI tokio runtime")
     })
 }
 
-static SHARED_CONNECTION: tokio::sync::OnceCell<AccessibilityConnection> =
-    tokio::sync::OnceCell::const_new();
+static SHARED_CONNECTION: tokio::sync::Mutex<Option<AccessibilityConnection>> =
+    tokio::sync::Mutex::const_new(None);
 
 /// Keep one AT-SPI connection and registry registration alive for the daemon
-/// lifetime. WebKitGTK only publishes its WebProcess accessibility subtree
-/// while the registry reports an interested listener.
-async fn shared_connection() -> Result<&'static AccessibilityConnection> {
-    SHARED_CONNECTION
-        .get_or_try_init(|| async {
-            let conn = AccessibilityConnection::new()
-                .await
-                .map_err(|error| anyhow!("AT-SPI connect failed: {error}"))?;
-            if let Err(error) = conn.add_registry_event::<atspi::ObjectEvents>().await {
-                dlog!("AT-SPI object-event registration failed: {error}");
-            }
-            Ok(conn)
-        })
+/// lifetime, reconnecting automatically if the D-Bus transport drops. WebKitGTK
+/// only publishes its WebProcess accessibility subtree while the registry
+/// reports an interested listener.
+async fn shared_connection() -> Result<AccessibilityConnection> {
+    let mut guard = SHARED_CONNECTION.lock().await;
+    if let Some(conn) = guard.as_ref() {
+        return Ok(conn.clone());
+    }
+    let conn = AccessibilityConnection::new()
         .await
+        .map_err(|error| anyhow!("AT-SPI connect failed: {error}"))?;
+    if let Err(error) = conn.add_registry_event::<atspi::ObjectEvents>().await {
+        dlog!("AT-SPI object-event registration failed: {error}");
+    }
+    *guard = Some(conn.clone());
+    Ok(conn)
+}
+
+/// Drop the cached AT-SPI connection and owner-PID cache so the next call
+/// establishes a fresh D-Bus transport.
+async fn reset_shared_connection() {
+    let mut guard = SHARED_CONNECTION.lock().await;
+    *guard = None;
+    clear_owner_pid_cache();
+}
+
+async fn reset_connection_if_transport_error(err: &anyhow::Error) -> bool {
+    if is_dbus_transport_anyhow(err) {
+        dlog!("AT-SPI D-Bus transport error ({err:#}); dropping cached connection");
+        reset_shared_connection().await;
+        true
+    } else {
+        false
+    }
+}
+
+/// Small bounded cache mapping D-Bus unique names (`:1.42`) to their Unix PID.
+/// Unique bus names are never reassigned to a different connection on the same
+/// bus daemon, so caching eliminates per-action `GetConnectionUnixProcessID`
+/// round-trips while entries are evicted on `ServiceUnknown` / bus reconnect.
+fn owner_pid_cache() -> &'static Mutex<HashMap<String, u32>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn clear_owner_pid_cache() {
+    if let Ok(mut map) = owner_pid_cache().lock() {
+        map.clear();
+    }
+}
+
+fn evict_owner_pid(owner: &str) {
+    if let Ok(mut map) = owner_pid_cache().lock() {
+        map.remove(owner);
+    }
+}
+
+fn cache_owner_pid(owner: &str, pid: u32) {
+    if let Ok(mut map) = owner_pid_cache().lock() {
+        if map.len() >= 256 && !map.contains_key(owner) {
+            map.clear();
+        }
+        map.insert(owner.to_owned(), pid);
+    }
+}
+
+fn cached_owner_pid(owner: &str) -> Option<u32> {
+    owner_pid_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(owner).copied())
+}
+
+/// Returns `true` if `candidate` is `ancestor` or a child/descendant process
+/// of `ancestor` (checked via `/proc/<pid>/stat` PPID chain, bounded to 8 hops,
+/// so WebKitGTK's WebProcess peer is accepted for its parent browser PID).
+fn is_same_or_descendant_pid(candidate: u32, ancestor: u32) -> bool {
+    if candidate == ancestor {
+        return true;
+    }
+    let mut current = candidate;
+    for _ in 0..8 {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{current}/stat")) else {
+            return false;
+        };
+        // Field 2 is `(comm)` which may contain spaces/parens; find the last `)`.
+        let Some(after_comm) = stat.rsplit_once(')').map(|(_, rest)| rest) else {
+            return false;
+        };
+        // Fields after `)`: state (0), ppid (1).
+        let Some(ppid) = after_comm
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            return false;
+        };
+        if ppid == 0 || ppid == current {
+            return false;
+        }
+        if ppid == ancestor {
+            return true;
+        }
+        current = ppid;
+    }
+    false
+}
+
+/// Verify that `unique_owner` still belongs to `expected_pid` (or its child
+/// WebProcess), using the small cached `GetConnectionUnixProcessID` map.
+async fn verify_unique_owner_pid(
+    conn: &AccessibilityConnection,
+    unique_owner: &str,
+    expected_pid: u32,
+) -> Result<()> {
+    if let Some(owner_pid) = cached_owner_pid(unique_owner) {
+        if is_same_or_descendant_pid(owner_pid, expected_pid) {
+            return Ok(());
+        }
+        return Err(StaleAtspiElement(format!(
+            "AT-SPI owner {unique_owner} belongs to pid {owner_pid}, not {expected_pid}"
+        ))
+        .into());
+    }
+
+    let dbus = atspi::zbus::fdo::DBusProxy::new(conn.connection())
+        .await
+        .map_err(|e| anyhow!("DBus proxy unavailable: {e}"))?;
+    let bus_name = atspi::zbus::names::BusName::try_from(unique_owner.to_owned())
+        .map_err(|e| StaleAtspiElement(format!("invalid AT-SPI owner {unique_owner:?}: {e}")))?;
+    match call(dbus.get_connection_unix_process_id(bus_name)).await {
+        Some(Ok(owner_pid)) => {
+            cache_owner_pid(unique_owner, owner_pid);
+            if is_same_or_descendant_pid(owner_pid, expected_pid) {
+                Ok(())
+            } else {
+                Err(StaleAtspiElement(format!(
+                    "AT-SPI owner {unique_owner} belongs to pid {owner_pid}, not {expected_pid}"
+                ))
+                .into())
+            }
+        }
+        Some(Err(err)) => {
+            let zerr: atspi::zbus::Error = err.into();
+            if is_dbus_stale_zbus_error(&zerr) {
+                evict_owner_pid(unique_owner);
+                Err(StaleAtspiElement(format!(
+                    "stale AT-SPI owner {unique_owner}: {zerr}"
+                ))
+                .into())
+            } else {
+                let aerr = anyhow!("GetConnectionUnixProcessID failed for {unique_owner}: {zerr}");
+                let _ = reset_connection_if_transport_error(&aerr).await;
+                Err(aerr)
+            }
+        }
+        None => Err(anyhow!(
+            "GetConnectionUnixProcessID timed out for {unique_owner}"
+        )),
+    }
+}
+
+fn classify_zbus_error<E: std::error::Error + Send + Sync + 'static>(
+    context: &str,
+    identity: &AtspiIdentity,
+    err: E,
+) -> anyhow::Error {
+    let text = err.to_string();
+    if text.contains("ServiceUnknown") || text.contains("NameHasNoOwner") {
+        evict_owner_pid(&identity.unique_owner);
+    }
+    let wrapped: anyhow::Error = err.into();
+    if is_stale_atspi_error(&wrapped) {
+        StaleAtspiElement(format!(
+            "stale AT-SPI element {}{} ({context}): {text}",
+            identity.unique_owner, identity.object_path
+        ))
+        .into()
+    } else {
+        wrapped.context(format!("{context}"))
+    }
+}
+
+fn map_proxy_error<E: std::error::Error + Send + Sync + 'static>(
+    context: &str,
+    identity: Option<&AtspiIdentity>,
+    err: E,
+) -> anyhow::Error {
+    match identity {
+        Some(id) => classify_zbus_error(context, id, err),
+        None => anyhow!("{context}: {err}"),
+    }
+}
+
+/// Build an `AccessibleProxy` directly from a cached `AtspiIdentity` after
+/// verifying `unique_owner` still belongs to `pid`. Keeps `CacheProperties::No`
+/// for Qt5 safety.
+async fn direct_accessible_for<'a>(
+    conn: &'a AccessibilityConnection,
+    pid: u32,
+    identity: &AtspiIdentity,
+) -> Result<AccessibleProxy<'a>> {
+    verify_unique_owner_pid(conn, &identity.unique_owner, pid).await?;
+    let oref = RawObjectRef {
+        name: identity.unique_owner.clone(),
+        path: identity.object_path.clone(),
+    };
+    accessible_for(conn, &oref).await
 }
 
 /// Establish the process-lifetime listener before accessibility-aware apps are
@@ -262,11 +579,18 @@ struct Visited<'a> {
     /// Display text: the accessible `name`, or — for editable/text widgets that
     /// expose no name — the Text-interface content (where typed text lives).
     name: String,
+    description: Option<String>,
     value: Option<String>,
     checked: Option<bool>,
     enabled: Option<bool>,
     selected: Option<bool>,
+    expanded: Option<bool>,
     selectable: bool,
+    accessible_id: Option<String>,
+    aria_role: Option<String>,
+    url: Option<String>,
+    min_value: Option<f64>,
+    max_value: Option<f64>,
     actions: Vec<String>,
     has_editable: bool,
     has_value: bool,
@@ -398,18 +722,28 @@ async fn canonical_unique_owner(
         .map(|owner| owner.to_string())
 }
 
+async fn raw_accessible_proxy<'a>(
+    conn: &'a atspi::zbus::Connection,
+    oref: &RawObjectRef,
+) -> Result<atspi::zbus::Proxy<'a>> {
+    atspi::zbus::proxy::Builder::new(conn)
+        .destination(oref.name.clone())
+        .map_err(|e| anyhow!("bad Accessible destination: {e}"))?
+        .path(oref.path.clone())
+        .map_err(|e| anyhow!("bad Accessible path: {e}"))?
+        .interface("org.a11y.atspi.Accessible")
+        .map_err(|e| anyhow!("bad Accessible interface: {e}"))?
+        .cache_properties(atspi::zbus::proxy::CacheProperties::No)
+        .build()
+        .await
+        .map_err(|e| anyhow!("Accessible proxy unavailable: {e}"))
+}
+
 async fn raw_children(
     conn: &atspi::zbus::Connection,
     oref: &RawObjectRef,
 ) -> Result<Vec<RawObjectRef>> {
-    let proxy = atspi::zbus::Proxy::new(
-        conn,
-        oref.name.as_str(),
-        oref.path.as_str(),
-        "org.a11y.atspi.Accessible",
-    )
-    .await
-    .map_err(|e| anyhow!("Accessible proxy unavailable: {e}"))?;
+    let proxy = raw_accessible_proxy(conn, oref).await?;
     let refs: Vec<(String, atspi::zbus::zvariant::OwnedObjectPath)> = proxy
         .call("GetChildren", &())
         .await
@@ -432,14 +766,7 @@ async fn raw_child(
     oref: &RawObjectRef,
     index: i32,
 ) -> Result<RawObjectRef> {
-    let proxy = atspi::zbus::Proxy::new(
-        conn,
-        oref.name.as_str(),
-        oref.path.as_str(),
-        "org.a11y.atspi.Accessible",
-    )
-    .await
-    .map_err(|e| anyhow!("Accessible proxy unavailable: {e}"))?;
+    let proxy = raw_accessible_proxy(conn, oref).await?;
     let (name, path): (String, atspi::zbus::zvariant::OwnedObjectPath) = proxy
         .call("GetChildAtIndex", &(index,))
         .await
@@ -448,6 +775,160 @@ async fn raw_child(
         name,
         path: path.to_string(),
     })
+}
+
+/// Read AT-SPI action names via `NActions` + concurrent `GetName(i)` calls.
+///
+/// Deliberately avoids `Action.GetActions` (`a(sss)`): older `at-spi2-atk` /
+/// Chromium bridges have a libdbus marshaling bug when serializing `a(sss)`
+/// structs that triggers `abort()` inside the target application process.
+/// Pipelining `GetName(0..n)` concurrently preserves both single-wave latency
+/// and the original AT-SPI action index order for `DoAction(i)`.
+async fn read_action_names(ap: &atspi::proxy::action::ActionProxy<'_>) -> Vec<String> {
+    let n = call(ap.n_actions()).await.and_then(|r| r.ok()).unwrap_or(0);
+    let count = n.clamp(0, 64) as usize;
+    let get = |i: usize| async move {
+        call(ap.get_name(i as i32))
+            .await
+            .and_then(|result| result.ok())
+            .unwrap_or_default()
+    };
+    match count {
+        0 => Vec::new(),
+        1 => vec![get(0).await],
+        2 => {
+            let (a, b) = tokio::join!(get(0), get(1));
+            vec![a, b]
+        }
+        3 => {
+            let (a, b, c) = tokio::join!(get(0), get(1), get(2));
+            vec![a, b, c]
+        }
+        4 => {
+            let (a, b, c, d) = tokio::join!(get(0), get(1), get(2), get(3));
+            vec![a, b, c, d]
+        }
+        _ => {
+            let mut actions = Vec::with_capacity(count);
+            for i in 0..count {
+                actions.push(get(i).await);
+            }
+            actions
+        }
+    }
+}
+
+fn is_hypertext_container_role(role_lower: &str) -> bool {
+    matches!(
+        role_lower,
+        "frame"
+            | "window"
+            | "dialog"
+            | "alert"
+            | "panel"
+            | "filler"
+            | "section"
+            | "grouping"
+            | "scroll pane"
+            | "menu bar"
+            | "tool bar"
+            | "status bar"
+            | "document web"
+            | "document frame"
+            | "document"
+            | "landmark"
+            | "list"
+            | "list box"
+            | "table"
+            | "table row"
+            | "tree"
+            | "tree table"
+            | "page tab list"
+            | "menu"
+            | "popup menu"
+            | "redundant object"
+            | "unknown"
+    )
+}
+
+/// Decide whether to query `org.a11y.atspi.Text` during a tree walk.
+///
+/// Editable controls always read `Text`. Non-editable structural containers
+/// that already have children expose AT-SPI Hypertext embedded-object
+/// placeholders (`U+FFFC`) and child text concatenations; skipping `Text` on
+/// them avoids redundant D-Bus RPCs and prevents placeholder strings from
+/// defeating layout-wrapper collapse in projection.
+fn should_read_text_interface(
+    role_lower: &str,
+    has_text: bool,
+    has_editable: bool,
+    child_count: i32,
+) -> bool {
+    if !has_text || role_lower.contains("password") {
+        return false;
+    }
+    if has_editable {
+        return true;
+    }
+    !(child_count > 0 && is_hypertext_container_role(role_lower))
+}
+
+/// Strip AT-SPI Hypertext embedded-object replacement characters (`U+FFFC`)
+/// from non-editable labels/text and trim surrounding whitespace.
+fn strip_embedded_object_placeholders(raw: &str) -> String {
+    raw.replace('\u{FFFC}', "").trim().to_owned()
+}
+
+/// Compare two non-editable strings ignoring Unicode whitespace differences
+/// so accessible labels and `Text` readouts differing only by spacing do not
+/// emit redundant `value="..."` fields.
+fn same_non_whitespace_text(left: &str, right: &str) -> bool {
+    left.chars()
+        .filter(|ch| !ch.is_whitespace())
+        .eq(right.chars().filter(|ch| !ch.is_whitespace()))
+}
+
+fn should_read_accessible_attributes(
+    role_lower: &str,
+    in_web_doc: bool,
+    has_action: bool,
+    has_editable: bool,
+    has_value: bool,
+    selectable: bool,
+) -> bool {
+    if in_web_doc || is_document_role(role_lower) || has_action || has_editable || has_value || selectable {
+        return true;
+    }
+    matches!(
+        role_lower,
+        "panel"
+            | "section"
+            | "grouping"
+            | "dialog"
+            | "alert"
+            | "frame"
+            | "window"
+            | "entry"
+            | "text"
+            | "push button"
+            | "button"
+            | "check box"
+            | "checkbox"
+            | "radio button"
+            | "toggle button"
+            | "combo box"
+            | "link"
+            | "list item"
+            | "tree item"
+            | "menu item"
+            | "page tab"
+            | "tab"
+            | "slider"
+            | "spin button"
+            | "heading"
+            | "tool bar"
+            | "status bar"
+    )
 }
 
 /// Resolve the process id behind an application accessible's D-Bus name.
@@ -1028,10 +1509,13 @@ async fn collect_visited_into<'a>(
             }
         };
 
-        let (role_r, state_r, ifaces_r) = tokio::join!(
+        let (role_r, state_r, ifaces_r, name_r, desc_r, children_r) = tokio::join!(
             call(acc.get_role_name()),
             call(acc.get_state()),
             call(acc.get_interfaces()),
+            call(acc.name()),
+            call(acc.description()),
+            call(acc.child_count()),
         );
         let ifaces = match ifaces_r {
             Some(Ok(i)) => {
@@ -1067,49 +1551,56 @@ async fn collect_visited_into<'a>(
             status.incomplete("state_unavailable");
         }
         let role = role_r.and_then(Result::ok).unwrap_or_default();
+        let state_opt = state_r.as_ref().and_then(|state| state.as_ref().ok());
         // Closed native menus can expose thousands of unrealized commands.
-        // Read their visibility before names, interfaces' details or children;
+        // Check visibility before reading sub-interfaces or children;
         // opening a menu makes its items eligible on the next observation.
-        if hidden_native_menu(
-            &role,
-            state_r.as_ref().and_then(|state| state.as_ref().ok()),
-            in_web_doc,
-        ) {
+        if hidden_native_menu(&role, state_opt, in_web_doc) {
             status.truncate("hidden_menu_subtrees_omitted");
             continue;
         }
-        let has_action = ifaces.contains(Interface::Action);
-        let has_editable = ifaces.contains(Interface::EditableText);
-        let has_value = ifaces.contains(Interface::Value);
-        let has_component = ifaces.contains(Interface::Component);
-        let has_text = ifaces.contains(Interface::Text);
-
-        let (name_r, children_r) = tokio::join!(call(acc.name()), call(acc.child_count()));
         if !matches!(&name_r, Some(Ok(_))) {
             status.incomplete("name_unavailable");
         }
         if !matches!(&children_r, Some(Ok(count)) if *count >= 0) {
             status.incomplete("children_unavailable");
         }
+        let has_action = ifaces.contains(Interface::Action);
+        let has_editable = ifaces.contains(Interface::EditableText);
+        let has_value = ifaces.contains(Interface::Value);
+        let has_component = ifaces.contains(Interface::Component);
+        let has_text = ifaces.contains(Interface::Text);
+        let has_document = ifaces.contains(Interface::Document);
+
         let mut name = name_r.and_then(Result::ok).unwrap_or_default();
-        let focused = matches!(state_r.as_ref(), Some(Ok(s)) if s.contains(State::Focused));
+        if !has_editable && name.contains('\u{FFFC}') {
+            name = strip_embedded_object_placeholders(&name);
+        }
+        let child_count = children_r
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .copied()
+            .unwrap_or(0);
+        let description = desc_r
+            .and_then(Result::ok)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let focused = state_opt.is_some_and(|s| s.contains(State::Focused));
+        let expanded = state_opt.and_then(|state| {
+            if state.contains(State::Expandable) || state.contains(State::Expanded) {
+                Some(state.contains(State::Expanded))
+            } else {
+                None
+            }
+        });
         let role_lower = role.to_ascii_lowercase();
         let checked = if role_lower.contains("check") {
-            state_r
-                .as_ref()
-                .and_then(|state| state.as_ref().ok())
-                .map(|state| state.contains(State::Checked))
+            state_opt.map(|state| state.contains(State::Checked))
         } else {
             None
         };
-        let enabled = state_r
-            .as_ref()
-            .and_then(|state| state.as_ref().ok())
-            .map(is_enabled_state);
-        let selectable = state_r
-            .as_ref()
-            .and_then(|state| state.as_ref().ok())
-            .is_some_and(|state| state.contains(State::Selectable));
+        let enabled = state_opt.map(is_enabled_state);
+        let selectable = state_opt.is_some_and(|state| state.contains(State::Selectable));
         let selected = if role_lower.contains("check") {
             checked
         } else if role_lower.contains("radio")
@@ -1117,103 +1608,201 @@ async fn collect_visited_into<'a>(
             || role_lower.contains("menu item")
             || matches!(role_lower.as_str(), "tab" | "page tab" | "tab item")
         {
-            state_r
-                .as_ref()
-                .and_then(|state| state.as_ref().ok())
-                .map(|state| state.contains(State::Selected) || state.contains(State::Checked))
+            state_opt.map(|state| state.contains(State::Selected) || state.contains(State::Checked))
         } else {
             None
         };
 
-        // Collect action names, numeric value, and (crucially) Text-interface
-        // content. Only touch `proxies` when an interface is actually present,
-        // and drop the borrow before `acc` moves into `visited`.
-        let mut actions: Vec<String> = Vec::new();
-        let mut value: Option<String> = None;
-        let mut text_content = None;
-        if has_action || has_value || has_text {
-            if let Some(Ok(proxies)) = call(acc.proxies()).await {
-                if has_action {
-                    if let Some(Ok(ap)) = call(proxies.action()).await {
-                        let n = call(ap.n_actions()).await.and_then(|r| r.ok()).unwrap_or(0);
-                        for i in 0..n {
-                            // Preserve the AT-SPI action index even when an
-                            // individual name lookup fails. `do_action` takes
-                            // this original index, so compacting the vector
-                            // could otherwise actuate a different action than
-                            // the name we selected.
-                            actions.push(
-                                call(ap.get_name(i))
-                                    .await
-                                    .and_then(|result| result.ok())
-                                    .unwrap_or_default(),
-                            );
-                        }
-                    }
-                }
-                if has_value {
-                    if let Some(Ok(vp)) = call(proxies.value()).await {
-                        value = call(vp.current_value())
-                            .await
-                            .and_then(|r| r.ok())
-                            .map(format_value);
-                    }
-                }
-                if has_text && !role.to_ascii_lowercase().contains("password") {
-                    if let Some(Ok(tp)) = call(proxies.text()).await {
-                        let count = call(tp.character_count()).await.and_then(|r| r.ok());
-                        if let Some(count) = count {
-                            text_content = if count == 0 {
-                                Some(String::new())
-                            } else {
-                                call(tp.get_text(0, count.min(4096)))
-                                    .await
-                                    .and_then(|result| result.ok())
-                            };
-                        }
-                    }
-                    if text_content.is_none() {
-                        status.incomplete("text_unavailable");
-                    }
-                }
+        // Collect action names, numeric value/range, Text content, selective
+        // Accessible attributes (`id`, `xml-roles`), and Document URL
+        // concurrently in a single batch per node.
+        let read_attrs = should_read_accessible_attributes(
+            &role_lower,
+            in_web_doc,
+            has_action,
+            has_editable,
+            has_value,
+            selectable,
+        );
+        let read_doc_url = is_document_role(&role) && has_document;
+        let read_text = should_read_text_interface(&role_lower, has_text, has_editable, child_count);
+        let need_proxies = has_action || has_value || read_text || read_doc_url;
+
+        let attrs_fut = async {
+            if read_attrs {
+                call(acc.get_attributes()).await.and_then(Result::ok)
             } else {
-                status.incomplete("interface_proxies_unavailable");
+                None
             }
-        }
+        };
+        let sub_ifaces_fut = async {
+            if !need_proxies {
+                return Ok((Vec::new(), None, None, None, None, None, false));
+            }
+            let Some(Ok(proxies)) = call(acc.proxies()).await else {
+                return Err(());
+            };
+            let action_fut = async {
+                if !has_action {
+                    return Vec::new();
+                }
+                if let Some(Ok(ap)) = call(proxies.action()).await {
+                    read_action_names(&ap).await
+                } else {
+                    Vec::new()
+                }
+            };
+            let value_fut = async {
+                if !has_value {
+                    return (None, None, None);
+                }
+                if let Some(Ok(vp)) = call(proxies.value()).await {
+                    let (cur_r, min_r, max_r) = tokio::join!(
+                        call(vp.current_value()),
+                        call(vp.minimum_value()),
+                        call(vp.maximum_value()),
+                    );
+                    let cur = cur_r.and_then(Result::ok).map(format_value);
+                    let min_v = min_r.and_then(Result::ok).filter(|v| v.is_finite());
+                    let max_v = max_r.and_then(Result::ok).filter(|v| v.is_finite());
+                    (cur, min_v, max_v)
+                } else {
+                    (None, None, None)
+                }
+            };
+            let text_fut = async {
+                if !read_text {
+                    return (None, false);
+                }
+                let mut text_content = None;
+                if let Some(Ok(tp)) = call(proxies.text()).await {
+                    let count = call(tp.character_count()).await.and_then(Result::ok);
+                    if let Some(count) = count {
+                        text_content = if count == 0 {
+                            Some(String::new())
+                        } else {
+                            call(tp.get_text(0, count.min(4096)))
+                                .await
+                                .and_then(Result::ok)
+                        };
+                    }
+                }
+                let missing = text_content.is_none();
+                (text_content, missing)
+            };
+            let doc_fut = async {
+                if !read_doc_url {
+                    return None;
+                }
+                let doc = call(proxies.document()).await?.ok()?;
+                let attrs = call(doc.get_attributes()).await?.ok()?;
+                attrs
+                    .get("DocURL")
+                    .or_else(|| attrs.get("URI"))
+                    .or_else(|| attrs.get("docurl"))
+                    .or_else(|| attrs.get("uri"))
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            };
+            let (actions, (val, min_v, max_v), (text_content, text_missing), doc_url) =
+                tokio::join!(action_fut, value_fut, text_fut, doc_fut);
+            Ok((
+                actions,
+                val,
+                min_v,
+                max_v,
+                text_content,
+                doc_url,
+                text_missing,
+            ))
+        };
+
+        let (attrs_opt, sub_res) = tokio::join!(attrs_fut, sub_ifaces_fut);
+        let accessible_id = attrs_opt
+            .as_ref()
+            .and_then(|m| m.get("id"))
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let aria_role = attrs_opt
+            .as_ref()
+            .and_then(|m| m.get("xml-roles"))
+            .and_then(|s| s.split_whitespace().next())
+            .map(str::to_owned)
+            .filter(|s| !s.is_empty());
+
+        let (actions, mut value, min_value, max_value, text_content, url) = match sub_res {
+            Ok((actions, val, min_v, max_v, text_content, doc_url, text_missing)) => {
+                if text_missing {
+                    status.incomplete("text_unavailable");
+                }
+                (actions, val, min_v, max_v, text_content, doc_url)
+            }
+            Err(()) => {
+                status.incomplete("interface_proxies_unavailable");
+                (Vec::new(), None, None, None, None, None)
+            }
+        };
 
         if let Some(text) = text_content {
             // Keep editable contents separate from their accessible label so
             // edits (including clearing the field) remain observable.
             if has_editable && !has_value {
                 value = Some(text);
-            } else if name.trim().is_empty() {
-                name = text;
-            } else if value.is_none() && text != name {
-                value = Some(text);
+            } else {
+                let cleaned = strip_embedded_object_placeholders(&text);
+                if !cleaned.is_empty() {
+                    if name.trim().is_empty() {
+                        name = cleaned;
+                    } else if value.is_none() && !same_non_whitespace_text(&cleaned, &name) {
+                        value = Some(cleaned);
+                    }
+                }
             }
         }
 
         // Children inherit web-document context, plus this node's own role.
         let child_in_web_doc = in_web_doc || is_document_role(&role);
 
-        // Calc exposes over a billion virtual children. Never request the
-        // whole array: one cursor per ancestor preserves preorder while the
-        // node/depth budget is checked before each GetChildAtIndex request.
+        // Batch child discovery with single-RT `GetChildren` for non-managed
+        // containers with <= 512 children; keep incremental `GetChildAtIndex`
+        // cursors for larger containers (and omit `ManagesDescendants` virtual
+        // trees such as spreadsheets that expose millions of virtual cells).
         if let Some(Ok(count)) = children_r {
             if count > 0 {
-                // AT-SPI says managed descendants should not be enumerated.
-                // Calc creates new exported cell objects even for repeated
-                // GetChildAtIndex calls, retaining memory in the application.
-                if !matches!(state_r.as_ref(), Some(Ok(_))) {
+                if state_opt.is_none() {
                     // Without state, virtual-child ownership is unknown.
                     status.incomplete("state_unavailable");
-                } else if matches!(state_r.as_ref(), Some(Ok(state)) if state.contains(State::ManagesDescendants))
-                {
+                } else if state_opt.is_some_and(|state| state.contains(State::ManagesDescendants)) {
                     status.truncate("managed_descendants_omitted");
                 } else if max_depth.is_some_and(|limit| depth >= limit) {
                     status.truncate("max_depth_reached");
                 } else if budget == 0 {
                     status.truncate("max_elements_reached");
+                } else if count <= GET_CHILDREN_BATCH_LIMIT {
+                    match call(raw_children(zconn, &oref)).await {
+                        Some(Ok(kids)) if !kids.is_empty() => {
+                            for kid in kids.into_iter().rev() {
+                                stack.push(WalkEntry {
+                                    object: kid,
+                                    depth: depth + 1,
+                                    in_web_doc: child_in_web_doc,
+                                    frame_ordinal,
+                                    children: None,
+                                });
+                            }
+                        }
+                        _ => {
+                            // Fallback to incremental GetChildAtIndex cursor if
+                            // a bridge rejects GetChildren.
+                            stack.push(WalkEntry {
+                                object: oref.clone(),
+                                depth: depth + 1,
+                                in_web_doc: child_in_web_doc,
+                                frame_ordinal,
+                                children: Some(0..count),
+                            });
+                        }
+                    }
                 } else {
                     stack.push(WalkEntry {
                         object: oref.clone(),
@@ -1246,11 +1835,18 @@ async fn collect_visited_into<'a>(
             depth,
             role,
             name,
+            description,
             value,
             checked,
             enabled,
             selected,
+            expanded,
             selectable,
+            accessible_id,
+            aria_role,
+            url,
+            min_value,
+            max_value,
             actions,
             has_editable,
             has_value,
@@ -1322,13 +1918,19 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> (String, Vec<At
                 enabled: v.enabled,
                 selected: v.selected,
                 focused: Some(v.focused),
-                description: None,
+                description: v.description.clone(),
                 actions: v.actions.clone(),
                 element_key: element_index.unwrap_or_default() as u64,
                 depth: v.depth,
                 parent_element_index,
                 in_web_content: v.in_web_doc,
                 identity: v.identity.clone(),
+                expanded: v.expanded,
+                accessible_id: v.accessible_id.clone(),
+                aria_role: v.aria_role.clone(),
+                url: v.url.clone(),
+                min_value: v.min_value,
+                max_value: v.max_value,
             });
         }
         if is_indexable(v) {
@@ -1505,15 +2107,21 @@ pub struct WalkedTree {
 }
 
 /// Walk the AT-SPI tree with caller-supplied node + depth caps.
-/// `max_elements = None` keeps the historical 5 000-node default; `max_depth
-/// = None` keeps the historical unbounded depth. Issue #22865.
+/// `max_elements = None` keeps the 5 000-node default; `max_depth = None`
+/// keeps unbounded depth. Defaults to the 5 000 ms [`OBSERVATION_WALK_BUDGET`].
 pub fn walk_tree_bounded(
     pid: u32,
     xid: u64,
     max_elements: Option<usize>,
     max_depth: Option<usize>,
 ) -> Result<Option<WalkedTree>> {
-    walk_tree_bounded_with_timeout(pid, xid, max_elements, max_depth, OP_TIMEOUT)
+    walk_tree_bounded_with_timeout(
+        pid,
+        xid,
+        max_elements,
+        max_depth,
+        OBSERVATION_WALK_BUDGET,
+    )
 }
 
 pub(super) fn walk_tree_bounded_with_timeout(
@@ -1523,55 +2131,170 @@ pub(super) fn walk_tree_bounded_with_timeout(
     max_depth: Option<usize>,
     timeout: Duration,
 ) -> Result<Option<WalkedTree>> {
+    walk_tree_bounded_with_options(pid, xid, max_elements, max_depth, timeout, true)
+}
+
+pub(super) fn walk_tree_bounded_with_options(
+    pid: u32,
+    xid: u64,
+    max_elements: Option<usize>,
+    max_depth: Option<usize>,
+    timeout: Duration,
+    include_bounds: bool,
+) -> Result<Option<WalkedTree>> {
     runtime().block_on(async {
         // Tree traversal and bounds collection form one snapshot. Keep one
         // deadline for both phases so a dead AT-SPI peer cannot outlive the
         // operation timeout while resolving geometry.
         let deadline = tokio::time::Instant::now() + timeout;
-        let conn = match before_snapshot_deadline(deadline, shared_connection()).await {
-            Ok(result) => result?,
-            Err(_) => return Ok(None),
-        };
-        let walked =
-            collect_visited_until(conn, pid, xid, max_elements, max_depth, deadline).await?;
-        let Some((visited, scoped_frame, mut status)) = walked else {
-            return Ok(None);
-        };
-        let (markdown, nodes) = render(&visited, scoped_frame);
-        let mut bounds = Vec::new();
-        if !matches!(
-            before_snapshot_deadline(
+        for attempt in 0..2 {
+            let conn = match before_snapshot_deadline(deadline, shared_connection()).await {
+                Ok(Ok(conn)) => conn,
+                Ok(Err(err)) => {
+                    if attempt == 0 && reset_connection_if_transport_error(&err).await {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Err(_) => return Ok(None),
+            };
+            let walked = match collect_visited_until(
+                &conn,
+                pid,
+                xid,
+                max_elements,
+                max_depth,
                 deadline,
-                element_bounds_for_visited(&visited, pid, xid, deadline, &mut bounds),
             )
-            .await,
-            Ok(true)
-        ) {
-            dlog!("element bounds timed out for pid {pid}");
-            status.incomplete("element_bounds_timeout");
+            .await
+            {
+                Ok(walked) => walked,
+                Err(err) => {
+                    if attempt == 0 && reset_connection_if_transport_error(&err).await {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
+            let Some((visited, scoped_frame, mut status)) = walked else {
+                return Ok(None);
+            };
+            let (markdown, nodes) = render(&visited, scoped_frame);
+            let bounds = if include_bounds {
+                let mut bounds = Vec::new();
+                if !matches!(
+                    before_snapshot_deadline(
+                        deadline,
+                        element_bounds_for_visited(&visited, pid, xid, deadline, &mut bounds),
+                    )
+                    .await,
+                    Ok(true)
+                ) {
+                    dlog!("element bounds timed out for pid {pid}");
+                    status.incomplete("element_bounds_timeout");
+                }
+                // Bounds are keyed by the application-wide element index, so drop
+                // entries for windows this snapshot no longer shows.
+                if scoped_frame.is_some() {
+                    let emitted: std::collections::HashSet<usize> =
+                        nodes.iter().filter_map(|node| node.element_index).collect();
+                    bounds
+                        .into_iter()
+                        .filter(|(index, ..)| emitted.contains(index))
+                        .collect()
+                } else {
+                    bounds
+                }
+            } else {
+                Vec::new()
+            };
+            return Ok(Some(WalkedTree {
+                markdown,
+                nodes,
+                bounds,
+                window_scoped: scoped_frame.is_some(),
+                complete: status.complete,
+                truncated: status.truncated,
+                incomplete_notes: status.incomplete_notes,
+            }));
         }
-        // Bounds are keyed by the application-wide element index, so drop the
-        // entries for windows this snapshot no longer shows.
-        let bounds = if scoped_frame.is_some() {
-            let emitted: std::collections::HashSet<usize> =
-                nodes.iter().filter_map(|node| node.element_index).collect();
-            bounds
-                .into_iter()
-                .filter(|(index, ..)| emitted.contains(index))
-                .collect()
-        } else {
-            bounds
-        };
-        Ok(Some(WalkedTree {
-            markdown,
-            nodes,
-            bounds,
-            window_scoped: scoped_frame.is_some(),
-            complete: status.complete,
-            truncated: status.truncated,
-            incomplete_notes: status.incomplete_notes,
-        }))
+        Ok(None)
     })
+}
+
+/// Bounded window-scoped live walk to recover a stale `AtspiIdentity` by its
+/// structural [`ElementRefetchSignature`]. Succeeds ONLY when `ctx.unique_signature`
+/// carries a non-empty anchor (already verified unique in the cached snapshot)
+/// AND matches **exactly one** live node in the target window.
+async fn refetch_identity_by_signature(
+    conn: &AccessibilityConnection,
+    pid: u32,
+    ctx: &RefetchContext,
+    deadline: tokio::time::Instant,
+) -> Result<Option<AtspiIdentity>> {
+    let Some(target_sig) = ctx
+        .unique_signature
+        .as_ref()
+        .filter(|sig| sig.has_identifying_anchor())
+    else {
+        return Ok(None);
+    };
+    let Some((visited, scoped_frame, _)) =
+        collect_visited_until(conn, pid, ctx.xid, None, None, deadline).await?
+    else {
+        return Ok(None);
+    };
+    if ctx.xid != 0 && scoped_frame.is_none() {
+        return Ok(None);
+    }
+    let mut matched: Option<AtspiIdentity> = None;
+    for node in &visited {
+        if let Some(frame) = scoped_frame {
+            if node.frame_ordinal != frame {
+                continue;
+            }
+        }
+        let cand_sig = ElementRefetchSignature::from_parts(
+            &node.role,
+            &node.name,
+            node.accessible_id.as_deref(),
+            node.description.as_deref(),
+        );
+        if &cand_sig == target_sig {
+            if matched.is_some() {
+                // Ambiguous in live window -> fail closed.
+                return Ok(None);
+            }
+            matched = node.identity.clone();
+            if matched.is_none() {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(matched)
+}
+
+/// Synchronous wrapper for bounded dual-unique stale-element refetch.
+pub fn refetch_stale_element(
+    pid: u32,
+    xid: u64,
+    unique_signature: &ElementRefetchSignature,
+) -> Result<Option<AtspiIdentity>> {
+    if !unique_signature.has_identifying_anchor() {
+        return Ok(None);
+    }
+    let ctx = RefetchContext {
+        xid,
+        unique_signature: Some(unique_signature.clone()),
+    };
+    bounded(
+        async move {
+            let conn = shared_connection().await?;
+            let deadline = tokio::time::Instant::now() + REFETCH_BUDGET;
+            refetch_identity_by_signature(&conn, pid, &ctx, deadline).await
+        },
+        || Ok(None),
+    )
 }
 
 /// Pick the editable node to write into, by priority:
@@ -1647,6 +2370,51 @@ async fn write_through_editable_proxies(
     Ok(true)
 }
 
+/// Run `op` against a direct `AccessibleProxy` for `identity`. If `op` fails
+/// with a stale AT-SPI error (`UnknownObject` / `UnknownInterface` /
+/// `ServiceUnknown` / `StaleAtspiElement`) and `refetch` carries a unique
+/// signature anchor, perform a bounded dual-unique refetch walk and retry `op`
+/// once against the refreshed `AtspiIdentity`.
+async fn with_direct_identity_or_refetch<T, F, Fut>(
+    conn: &AccessibilityConnection,
+    pid: u32,
+    identity: &AtspiIdentity,
+    refetch: Option<&RefetchContext>,
+    refetch_deadline: tokio::time::Instant,
+    mut op: F,
+) -> Result<T>
+where
+    F: FnMut(AtspiIdentity) -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    match op(identity.clone()).await {
+        Ok(value) => Ok(value),
+        Err(err) => {
+            if reset_connection_if_transport_error(&err).await {
+                return Err(err);
+            }
+            if is_stale_atspi_error(&err) {
+                if let Some(ctx) = refetch {
+                    if let Some(refreshed) =
+                        refetch_identity_by_signature(conn, pid, ctx, refetch_deadline).await?
+                    {
+                        return op(refreshed).await;
+                    }
+                }
+                if err.downcast_ref::<StaleAtspiElement>().is_some() {
+                    return Err(err);
+                }
+                return Err(StaleAtspiElement(format!(
+                    "stale AT-SPI element {}{}: {err}",
+                    identity.unique_owner, identity.object_path
+                ))
+                .into());
+            }
+            Err(err)
+        }
+    }
+}
+
 /// Write into the best editable exposed by the current AT-SPI tree without
 /// falling through to synthetic X11 input.
 pub fn type_into_editable(pid: u32, text: &str) -> Result<()> {
@@ -1654,7 +2422,7 @@ pub fn type_into_editable(pid: u32, text: &str) -> Result<()> {
     attempt.finish(bounded(
         async {
             let conn = shared_connection().await?;
-            let visited = collect_visited(conn, pid)
+            let visited = collect_visited(&conn, pid)
                 .await?
                 .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
             if write_into_editable(&visited, text, &attempt).await? {
@@ -1673,7 +2441,7 @@ pub fn type_into_focused_window(pid: u32, xid: u64, text: &str) -> Result<()> {
     attempt.finish(bounded(
         async {
             let conn = shared_connection().await?;
-            let (visited, frame, _) = collect_visited_bounded(conn, pid, xid, None, None)
+            let (visited, frame, _) = collect_visited_bounded(&conn, pid, xid, None, None)
                 .await?
                 .ok_or_else(|| anyhow!("no AT-SPI application"))?;
             let frame = frame.ok_or_else(|| anyhow!("window has no exact AT-SPI frame"))?;
@@ -1691,6 +2459,47 @@ pub fn type_into_focused_window(pid: u32, xid: u64, text: &str) -> Result<()> {
     ))
 }
 
+async fn write_into_direct_identity(
+    conn: &AccessibilityConnection,
+    pid: u32,
+    idx: usize,
+    identity: &AtspiIdentity,
+    text: &str,
+    attempt: &InputAttempt,
+) -> Result<()> {
+    let acc = direct_accessible_for(conn, pid, identity).await?;
+    let proxies = acc
+        .proxies()
+        .await
+        .map_err(|e| classify_zbus_error("interface proxies unavailable", identity, e))?;
+    let et = proxies
+        .editable_text()
+        .await
+        .map_err(|e| classify_zbus_error("EditableText unavailable", identity, e))?;
+    let text_proxy = proxies
+        .text()
+        .await
+        .map_err(|e| classify_zbus_error("Text unavailable", identity, e))?;
+    let off = text_proxy
+        .caret_offset()
+        .await
+        .map_err(|e| classify_zbus_error("caret_offset failed", identity, e))?;
+    let len = i32::try_from(text.len())
+        .map_err(|_| anyhow!("AT-SPI text exceeds the supported UTF-8 byte length"))?;
+
+    attempt.dispatch();
+    let inserted = et
+        .insert_text(off, text, len)
+        .await
+        .map_err(|e| classify_zbus_error("InsertText failed", identity, e))?;
+    if !inserted {
+        return Err(anyhow!(
+            "element {idx} rejected AT-SPI InsertText (returned false)"
+        ));
+    }
+    Ok(())
+}
+
 /// Write into the exact indexed editable exposed by the caller's snapshot.
 pub fn type_into_editable_at(
     pid: u32,
@@ -1698,14 +2507,42 @@ pub fn type_into_editable_at(
     identity: Option<AtspiIdentity>,
     text: &str,
 ) -> Result<()> {
+    type_into_editable_at_with_refetch(pid, idx, identity, None, text)
+}
+
+pub fn type_into_editable_at_with_refetch(
+    pid: u32,
+    idx: usize,
+    identity: Option<AtspiIdentity>,
+    refetch: Option<&RefetchContext>,
+    text: &str,
+) -> Result<()> {
     let attempt = InputAttempt::default();
     attempt.finish(bounded(
         async {
             let conn = shared_connection().await?;
-            let visited = collect_visited(conn, pid)
+            if let Some(identity) = identity {
+                let refetch_deadline = tokio::time::Instant::now() + REFETCH_BUDGET;
+                return with_direct_identity_or_refetch(
+                    &conn,
+                    pid,
+                    &identity,
+                    refetch,
+                    refetch_deadline,
+                    |id| {
+                        let conn = conn.clone();
+                        let attempt = &attempt;
+                        async move {
+                            write_into_direct_identity(&conn, pid, idx, &id, text, attempt).await
+                        }
+                    },
+                )
+                .await;
+            }
+            let visited = collect_visited(&conn, pid)
                 .await?
                 .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
-            let target = select_indexable_target(&visited, idx, identity.as_ref())?;
+            let target = select_indexable_target(&visited, idx, None)?;
             if write_into_editable_target(target, text, &attempt).await? {
                 Ok(())
             } else {
@@ -1727,7 +2564,7 @@ pub fn insert_text(pid: u32, text: &str) -> Result<bool> {
     attempt.finish(bounded(
         async {
             let conn = shared_connection().await?;
-            let visited = match collect_visited(conn, pid).await? {
+            let visited = match collect_visited(&conn, pid).await? {
                 Some(v) => v,
                 None => return Ok(false),
             };
@@ -1826,7 +2663,7 @@ pub fn focused_is_editable(pid: u32) -> Result<Option<bool>> {
     bounded(
         async {
             let conn = shared_connection().await?;
-            let visited = match collect_visited(conn, pid).await? {
+            let visited = match collect_visited(&conn, pid).await? {
                 Some(v) => v,
                 None => return Ok(None),
             };
@@ -1915,7 +2752,8 @@ fn is_activation_action(name: &str) -> bool {
 fn is_checkbox_role(role: &str) -> bool {
     matches!(
         role.trim().to_ascii_lowercase().as_str(),
-        "check box" | "checkbox"
+        "check box" | "checkbox" | "radio button" | "toggle button" | "switch"
+            | "check menu item" | "radio menu item"
     )
 }
 
@@ -1991,7 +2829,7 @@ pub fn invoke_menu_path(pid: u32, path: &[String]) -> Result<()> {
         async {
             let conn = shared_connection().await?;
             for depth in 0..path.len() {
-                let visited = collect_visited(conn, pid)
+                let visited = collect_visited(&conn, pid)
                     .await?
                     .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
                 let matches = exact_menu_path_matches(&visited, &path[..=depth]);
@@ -2033,35 +2871,108 @@ pub fn invoke_menu_path(pid: u32, path: &[String]) -> Result<()> {
     )
 }
 
+async fn perform_action_direct(
+    conn: &AccessibilityConnection,
+    pid: u32,
+    idx: usize,
+    identity: &AtspiIdentity,
+    attempt: &InputAttempt,
+) -> Result<(String, bool)> {
+    let acc = direct_accessible_for(conn, pid, identity).await?;
+    let (role_r, state_r, ifaces_r) = tokio::join!(
+        call(acc.get_role_name()),
+        call(acc.get_state()),
+        call(acc.get_interfaces()),
+    );
+    let ifaces = match ifaces_r {
+        Some(Ok(ifaces)) => ifaces,
+        Some(Err(err)) => return Err(classify_zbus_error("get_interfaces failed", identity, err)),
+        None => return Err(anyhow!("get_interfaces timed out for element {idx}")),
+    };
+    let role = match role_r {
+        Some(Ok(role)) => role,
+        Some(Err(err)) => return Err(classify_zbus_error("get_role_name failed", identity, err)),
+        None => return Err(anyhow!("get_role_name timed out for element {idx}")),
+    };
+    let enabled = match state_r {
+        Some(Ok(state)) => Some(is_enabled_state(&state)),
+        Some(Err(err)) => return Err(classify_zbus_error("get_state failed", identity, err)),
+        None => None,
+    };
+    if enabled == Some(false) {
+        return Err(anyhow!("element {idx} is disabled"));
+    }
+    if !ifaces.contains(Interface::Action) {
+        return Err(anyhow!(
+            "element {idx} does not advertise a safe activation action"
+        ));
+    }
+    let proxies = acc
+        .proxies()
+        .await
+        .map_err(|e| classify_zbus_error("interface proxies unavailable", identity, e))?;
+    let ap = proxies
+        .action()
+        .await
+        .map_err(|e| classify_zbus_error("Action unavailable", identity, e))?;
+    let actions = read_action_names(&ap).await;
+    let suspected_noop = actions.is_empty() || is_passive_role(&role);
+    let chosen = activation_index(&role, &actions).ok_or_else(|| {
+        anyhow!("element {idx} does not advertise a safe activation action")
+    })?;
+    let action = actions.get(chosen).cloned().unwrap_or_default();
+    attempt.dispatch();
+    let accepted = ap
+        .do_action(chosen as i32)
+        .await
+        .map_err(|e| classify_zbus_error("doAction failed", identity, e))?;
+    if !accepted {
+        anyhow::bail!("doAction returned false");
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    Ok((action, suspected_noop))
+}
+
 pub fn perform_action(
     pid: u32,
     idx: usize,
     identity: Option<AtspiIdentity>,
 ) -> Result<(String, bool)> {
+    perform_action_with_refetch(pid, idx, identity, None)
+}
+
+pub fn perform_action_with_refetch(
+    pid: u32,
+    idx: usize,
+    identity: Option<AtspiIdentity>,
+    refetch: Option<&RefetchContext>,
+) -> Result<(String, bool)> {
     let attempt = InputAttempt::default();
     let result = bounded(
         async {
             let conn = shared_connection().await?;
-            let visited = collect_visited(conn, pid)
+            if let Some(identity) = identity {
+                let refetch_deadline = tokio::time::Instant::now() + REFETCH_BUDGET;
+                return with_direct_identity_or_refetch(
+                    &conn,
+                    pid,
+                    &identity,
+                    refetch,
+                    refetch_deadline,
+                    |id| {
+                        let conn = conn.clone();
+                        let attempt = &attempt;
+                        async move { perform_action_direct(&conn, pid, idx, &id, attempt).await }
+                    },
+                )
+                .await;
+            }
+            let visited = collect_visited(&conn, pid)
                 .await?
                 .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
-            let target = select_indexable_target(&visited, idx, identity.as_ref())?;
+            let target = select_indexable_target(&visited, idx, None)?;
 
-            // Suspected no-op: actuating `do_action(0)` on a passive display role
-            // (a `label`/`static`/`image` indexed only for its Value interface) or a
-            // node that advertises no action at all is the AT-SPI analogue of macOS'
-            // "element does not advertise this action" — the call returns success but
-            // likely changes nothing. Reuses the same passive-role detector
-            // `select_click_target` leans on for the coordinate paths. The caller
-            // turns this into `effect: "suspected_noop"` + an escalation hint.
             let suspected_noop = target.actions.is_empty() || is_passive_role(&target.role);
-
-            // Which action to actuate is decided by NAME, not by position. A
-            // GTK4 text view advertises `buffer.delete-line` first, so firing
-            // "action 0" there deletes a line of the user's document while
-            // reporting an ordinary click. An element that advertises no
-            // activation at all is a no-op the caller must escalate past —
-            // not an invitation to fire whatever happens to be first.
             let chosen = activation_index(&target.role, &target.actions).ok_or_else(|| {
                 anyhow!("element {idx} does not advertise a safe activation action")
             })?;
@@ -2083,10 +2994,6 @@ pub fn perform_action(
             if !accepted {
                 anyhow::bail!("doAction returned false");
             }
-            // AT-SPI's doAction acknowledgement can precede the renderer's
-            // queued DOM mutation. Give WebKit/Chromium one short event-loop
-            // turn before returning success so a caller's immediate external
-            // state read observes the action it was told was delivered.
             tokio::time::sleep(Duration::from_millis(50)).await;
             Ok((action, suspected_noop))
         },
@@ -2099,55 +3006,201 @@ pub fn perform_action(
     attempt.finish(result)
 }
 
+async fn perform_secondary_action_direct(
+    conn: &AccessibilityConnection,
+    pid: u32,
+    idx: usize,
+    identity: &AtspiIdentity,
+    requested: &str,
+) -> Result<String> {
+    if requested.is_empty() {
+        return Err(anyhow!("secondary action must not be empty"));
+    }
+    let acc = direct_accessible_for(conn, pid, identity).await?;
+    let (state_r, ifaces_r) = tokio::join!(call(acc.get_state()), call(acc.get_interfaces()));
+    let ifaces = match ifaces_r {
+        Some(Ok(ifaces)) => ifaces,
+        Some(Err(err)) => return Err(classify_zbus_error("get_interfaces failed", identity, err)),
+        None => return Err(anyhow!("get_interfaces timed out for element {idx}")),
+    };
+    let enabled = match state_r {
+        Some(Ok(state)) => Some(is_enabled_state(&state)),
+        Some(Err(err)) => return Err(classify_zbus_error("get_state failed", identity, err)),
+        None => None,
+    };
+    if enabled == Some(false) {
+        return Err(anyhow!("element {idx} is disabled"));
+    }
+    if !ifaces.contains(Interface::Action) {
+        return Err(anyhow!(
+            "secondary action '{requested}' is unavailable; element exposes no Action interface"
+        ));
+    }
+    let ap = acc
+        .proxies()
+        .await
+        .map_err(|e| classify_zbus_error("interface proxies unavailable", identity, e))?
+        .action()
+        .await
+        .map_err(|e| classify_zbus_error("Action unavailable", identity, e))?;
+    let actions = read_action_names(&ap).await;
+    let matches = actions
+        .iter()
+        .enumerate()
+        .filter(|(_, action)| action.as_str() == requested)
+        .collect::<Vec<_>>();
+    let [(action_index, action_name)] = matches.as_slice() else {
+        return Err(anyhow!(
+            "secondary action '{requested}' is unavailable or ambiguous; advertised actions: {}",
+            actions.join(", ")
+        ));
+    };
+    match call(ap.do_action(*action_index as i32)).await {
+        Some(Ok(true)) => Ok((*action_name).clone()),
+        Some(Ok(false)) => Err(anyhow!("secondary action returned false")),
+        Some(Err(error)) => Err(classify_zbus_error("secondary action failed", identity, error)),
+        None => Err(anyhow!("secondary action timed out")),
+    }
+}
+
 pub fn perform_secondary_action(
     pid: u32,
     idx: usize,
     identity: AtspiIdentity,
     requested: &str,
 ) -> Result<String> {
+    perform_secondary_action_with_refetch(pid, idx, identity, None, requested)
+}
+
+pub fn perform_secondary_action_with_refetch(
+    pid: u32,
+    idx: usize,
+    identity: AtspiIdentity,
+    refetch: Option<&RefetchContext>,
+    requested: &str,
+) -> Result<String> {
     let requested = requested.to_owned();
     bounded(
         async {
             let conn = shared_connection().await?;
-            let visited = collect_visited(conn, pid)
-                .await?
-                .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
-            let target = select_indexable_target(&visited, idx, Some(&identity))?;
-            if target.enabled == Some(false) {
-                return Err(anyhow!("element {idx} is disabled"));
-            }
-            if requested.is_empty() {
-                return Err(anyhow!("secondary action must not be empty"));
-            }
-            let matches = target
-                .actions
-                .iter()
-                .enumerate()
-                .filter(|(_, action)| action.as_str() == requested)
-                .collect::<Vec<_>>();
-            let [(action_index, action_name)] = matches.as_slice() else {
-                return Err(anyhow!(
-                    "secondary action '{requested}' is unavailable or ambiguous; advertised actions: {}",
-                    target.actions.join(", ")
-                ));
-            };
-            let action = target
-                .acc
-                .proxies()
-                .await
-                .map_err(|error| anyhow!("interface proxies unavailable: {error}"))?
-                .action()
-                .await
-                .map_err(|error| anyhow!("Action unavailable: {error}"))?;
-            match call(action.do_action(*action_index as i32)).await {
-                Some(Ok(true)) => Ok((*action_name).clone()),
-                Some(Ok(false)) => Err(anyhow!("secondary action returned false")),
-                Some(Err(error)) => Err(anyhow!("secondary action failed: {error}")),
-                None => Err(anyhow!("secondary action timed out")),
-            }
+            let refetch_deadline = tokio::time::Instant::now() + REFETCH_BUDGET;
+            with_direct_identity_or_refetch(
+                &conn,
+                pid,
+                &identity,
+                refetch,
+                refetch_deadline,
+                |id| {
+                    let conn = conn.clone();
+                    let requested = requested.clone();
+                    async move {
+                        perform_secondary_action_direct(&conn, pid, idx, &id, &requested).await
+                    }
+                },
+            )
+            .await
         },
         || Err(anyhow!("secondary action timed out for pid {pid}")),
     )
+}
+
+async fn scroll_accessible(
+    acc: &AccessibleProxy<'_>,
+    identity: Option<&AtspiIdentity>,
+    idx: usize,
+    direction: &str,
+    amount: usize,
+    has_value_hint: Option<bool>,
+    attempt: &InputAttempt,
+) -> Result<()> {
+    let has_value = match has_value_hint {
+        Some(v) => v,
+        None => match call(acc.get_interfaces()).await {
+            Some(Ok(ifaces)) => ifaces.contains(Interface::Value),
+            Some(Err(err)) => return Err(map_proxy_error("get_interfaces failed", identity, err)),
+            None => return Err(anyhow!("get_interfaces timed out for element {idx}")),
+        },
+    };
+    let proxies = acc
+        .proxies()
+        .await
+        .map_err(|e| map_proxy_error("interface proxies unavailable", identity, e))?;
+    let wanted = match direction {
+        "up" => ["scrollup", "scrollbackward"],
+        "left" => ["scrollleft", "scrollbackward"],
+        "right" => ["scrollright", "scrollforward"],
+        _ => ["scrolldown", "scrollforward"],
+    };
+    let mut selected = None;
+    let mut action_proxy = None;
+    if let Ok(action) = proxies.action().await {
+        let names = read_action_names(&action).await;
+        for (action_index, name) in names.into_iter().enumerate() {
+            let normalized: String = name
+                .chars()
+                .filter(|ch| ch.is_ascii_alphanumeric())
+                .flat_map(|ch| ch.to_lowercase())
+                .collect();
+            if wanted.iter().any(|candidate| *candidate == normalized) {
+                selected = Some(action_index as i32);
+                break;
+            }
+        }
+        action_proxy = Some(action);
+    }
+
+    if let (Some(action), Some(action_index)) = (action_proxy, selected) {
+        for _ in 0..amount.max(1) {
+            attempt.dispatch();
+            match call(action.do_action(action_index)).await {
+                Some(Ok(true)) => {}
+                Some(Ok(false)) => return Err(anyhow!("scroll action returned false")),
+                Some(Err(e)) => return Err(map_proxy_error("scroll action failed", identity, e)),
+                None => return Err(anyhow!("scroll action timed out")),
+            }
+        }
+        return Ok(());
+    }
+
+    if has_value {
+        let value = proxies
+            .value()
+            .await
+            .map_err(|e| map_proxy_error("Value interface unavailable", identity, e))?;
+        let (cur_r, min_r, max_r, inc_r) = tokio::join!(
+            call(value.current_value()),
+            call(value.minimum_value()),
+            call(value.maximum_value()),
+            call(value.minimum_increment()),
+        );
+        let current = match cur_r {
+            Some(Ok(v)) => v,
+            Some(Err(e)) => return Err(map_proxy_error("scroll value lookup failed", identity, e)),
+            None => return Err(anyhow!("scroll value lookup timed out")),
+        };
+        let minimum = min_r.and_then(|result| result.ok()).unwrap_or(current);
+        let maximum = max_r.and_then(|result| result.ok()).unwrap_or(current);
+        let increment = inc_r
+            .and_then(|result| result.ok())
+            .filter(|increment| *increment > 0.0)
+            .unwrap_or(1.0);
+        let sign = if matches!(direction, "up" | "left") {
+            -1.0
+        } else {
+            1.0
+        };
+        let next = (current + sign * increment * amount.max(1) as f64).clamp(minimum, maximum);
+        attempt.dispatch();
+        match call(value.set_current_value(next)).await {
+            Some(Ok(())) => return Ok(()),
+            Some(Err(e)) => return Err(map_proxy_error("scroll value update failed", identity, e)),
+            None => return Err(anyhow!("scroll value update timed out")),
+        }
+    }
+
+    Err(anyhow!(
+        "element {idx} exposes neither directional scroll actions nor Value"
+    ))
 }
 
 /// Invoke an indexed scroll target's directional AT-SPI action.
@@ -2162,159 +3215,139 @@ pub fn scroll_element(
     direction: &str,
     amount: usize,
 ) -> Result<()> {
+    scroll_element_with_refetch(pid, idx, identity, None, direction, amount)
+}
+
+pub fn scroll_element_with_refetch(
+    pid: u32,
+    idx: usize,
+    identity: Option<AtspiIdentity>,
+    refetch: Option<&RefetchContext>,
+    direction: &str,
+    amount: usize,
+) -> Result<()> {
     let attempt = InputAttempt::default();
     let result = bounded(
         async {
             let conn = shared_connection().await?;
-            let visited = collect_visited(conn, pid)
+            if let Some(identity) = identity {
+                let refetch_deadline = tokio::time::Instant::now() + REFETCH_BUDGET;
+                return with_direct_identity_or_refetch(
+                    &conn,
+                    pid,
+                    &identity,
+                    refetch,
+                    refetch_deadline,
+                    |id| {
+                        let conn = conn.clone();
+                        let attempt = &attempt;
+                        async move {
+                            let acc = direct_accessible_for(&conn, pid, &id).await?;
+                            scroll_accessible(&acc, Some(&id), idx, direction, amount, None, attempt)
+                                .await
+                        }
+                    },
+                )
+                .await;
+            }
+            let visited = collect_visited(&conn, pid)
                 .await?
                 .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
-            let target = select_indexable_target(&visited, idx, identity.as_ref())?;
-            let proxies = target
-                .acc
-                .proxies()
-                .await
-                .map_err(|e| anyhow!("interface proxies unavailable: {e}"))?;
-            let wanted = match direction {
-                "up" => ["scrollup", "scrollbackward"],
-                "left" => ["scrollleft", "scrollbackward"],
-                "right" => ["scrollright", "scrollforward"],
-                _ => ["scrolldown", "scrollforward"],
-            };
-            let mut selected = None;
-            let mut action_proxy = None;
-            if let Ok(action) = proxies.action().await {
-                let count = call(action.n_actions())
-                    .await
-                    .and_then(|result| result.ok())
-                    .unwrap_or(0);
-                for action_index in 0..count {
-                    if let Some(Ok(name)) = call(action.get_name(action_index)).await {
-                        let normalized: String = name
-                            .chars()
-                            .filter(|ch| ch.is_ascii_alphanumeric())
-                            .flat_map(|ch| ch.to_lowercase())
-                            .collect();
-                        if wanted.iter().any(|candidate| *candidate == normalized) {
-                            selected = Some(action_index);
-                            break;
-                        }
-                    }
-                }
-                action_proxy = Some(action);
-            }
-
-            if let (Some(action), Some(action_index)) = (action_proxy, selected) {
-                for _ in 0..amount.max(1) {
-                    attempt.dispatch();
-                    match call(action.do_action(action_index)).await {
-                        Some(Ok(true)) => {}
-                        Some(Ok(false)) => return Err(anyhow!("scroll action returned false")),
-                        Some(Err(e)) => return Err(anyhow!("scroll action failed: {e}")),
-                        None => return Err(anyhow!("scroll action timed out")),
-                    }
-                }
-                return Ok(());
-            }
-
-            if target.has_value {
-                let value = proxies
-                    .value()
-                    .await
-                    .map_err(|e| anyhow!("Value interface unavailable: {e}"))?;
-                let current = call(value.current_value())
-                    .await
-                    .and_then(|result| result.ok())
-                    .ok_or_else(|| anyhow!("scroll value lookup timed out"))?;
-                let minimum = call(value.minimum_value())
-                    .await
-                    .and_then(|result| result.ok())
-                    .unwrap_or(current);
-                let maximum = call(value.maximum_value())
-                    .await
-                    .and_then(|result| result.ok())
-                    .unwrap_or(current);
-                let increment = call(value.minimum_increment())
-                    .await
-                    .and_then(|result| result.ok())
-                    .filter(|increment| *increment > 0.0)
-                    .unwrap_or(1.0);
-                let sign = if matches!(direction, "up" | "left") {
-                    -1.0
-                } else {
-                    1.0
-                };
-                let next =
-                    (current + sign * increment * amount.max(1) as f64).clamp(minimum, maximum);
-                attempt.dispatch();
-                call(value.set_current_value(next))
-                    .await
-                    .and_then(|result| result.ok())
-                    .ok_or_else(|| anyhow!("scroll value update timed out"))?;
-                return Ok(());
-            }
-
-            Err(anyhow!(
-                "element {idx} exposes neither directional scroll actions nor Value"
-            ))
+            let target = select_indexable_target(&visited, idx, None)?;
+            scroll_accessible(
+                &target.acc,
+                None,
+                idx,
+                direction,
+                amount,
+                Some(target.has_value),
+                &attempt,
+            )
+            .await
         },
         || Err(anyhow!("scroll_element timed out for pid {pid}")),
     );
     attempt.finish(result)
 }
 
+async fn focus_accessible(
+    acc: &AccessibleProxy<'_>,
+    identity: Option<&AtspiIdentity>,
+    idx: usize,
+) -> Result<bool> {
+    let proxies = acc
+        .proxies()
+        .await
+        .map_err(|e| map_proxy_error("interface proxies unavailable", identity, e))?;
+    let component = proxies
+        .component()
+        .await
+        .map_err(|e| map_proxy_error("Component interface unavailable", identity, e))?;
+    let accepted = match call(component.grab_focus()).await {
+        Some(Ok(focused)) => focused,
+        Some(Err(e)) => {
+            return Err(map_proxy_error(
+                &format!("Component.GrabFocus failed for element {idx}"),
+                identity,
+                e,
+            ))
+        }
+        None => return Err(anyhow!("Component.GrabFocus timed out for element {idx}")),
+    };
+    if !accepted {
+        return Ok(false);
+    }
+
+    let settle_deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+    while tokio::time::Instant::now() < settle_deadline {
+        match tokio::time::timeout(std::time::Duration::from_millis(100), acc.get_state()).await {
+            Ok(Ok(state)) if state.contains(State::Focused) => return Ok(true),
+            _ => {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Give an indexed element keyboard focus through AT-SPI Component.GrabFocus
 /// without activating or raising its toplevel window.
-///
-/// `GrabFocus` acknowledges the request before Chromium/Electron necessarily
-/// updates its renderer-owned focused control. Sending key events immediately
-/// after the acknowledgement can therefore split one string between the old
-/// and new controls. Wait for the target's Focused state to become observable;
-/// an acknowledgement without read-back is not sufficient for global input.
 pub fn focus_element(pid: u32, idx: usize, identity: Option<AtspiIdentity>) -> Result<bool> {
+    focus_element_with_refetch(pid, idx, identity, None)
+}
+
+pub fn focus_element_with_refetch(
+    pid: u32,
+    idx: usize,
+    identity: Option<AtspiIdentity>,
+    refetch: Option<&RefetchContext>,
+) -> Result<bool> {
     bounded(
         async {
             let conn = shared_connection().await?;
-            let visited = collect_visited(conn, pid)
+            if let Some(identity) = identity {
+                let refetch_deadline = tokio::time::Instant::now() + REFETCH_BUDGET;
+                return with_direct_identity_or_refetch(
+                    &conn,
+                    pid,
+                    &identity,
+                    refetch,
+                    refetch_deadline,
+                    |id| {
+                        let conn = conn.clone();
+                        async move {
+                            let acc = direct_accessible_for(&conn, pid, &id).await?;
+                            focus_accessible(&acc, Some(&id), idx).await
+                        }
+                    },
+                )
+                .await;
+            }
+            let visited = collect_visited(&conn, pid)
                 .await?
                 .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
-            let target = select_indexable_target(&visited, idx, identity.as_ref())?;
-            let proxies = target
-                .acc
-                .proxies()
-                .await
-                .map_err(|e| anyhow!("interface proxies unavailable: {e}"))?;
-            let component = proxies
-                .component()
-                .await
-                .map_err(|e| anyhow!("Component interface unavailable: {e}"))?;
-            let accepted = match call(component.grab_focus()).await {
-                Some(Ok(focused)) => focused,
-                Some(Err(e)) => {
-                    return Err(anyhow!("Component.GrabFocus failed for element {idx}: {e}"))
-                }
-                None => return Err(anyhow!("Component.GrabFocus timed out for element {idx}")),
-            };
-            if !accepted {
-                return Ok(false);
-            }
-
-            let settle_deadline =
-                tokio::time::Instant::now() + std::time::Duration::from_millis(500);
-            while tokio::time::Instant::now() < settle_deadline {
-                match tokio::time::timeout(
-                    std::time::Duration::from_millis(100),
-                    target.acc.get_state(),
-                )
-                .await
-                {
-                    Ok(Ok(state)) if state.contains(State::Focused) => return Ok(true),
-                    _ => {
-                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                    }
-                }
-            }
-            Ok(false)
+            let target = select_indexable_target(&visited, idx, None)?;
+            focus_accessible(&target.acc, None, idx).await
         },
         || Err(anyhow!("focus_element timed out for pid {pid}")),
     )
@@ -2342,7 +3375,7 @@ pub fn perform_action_at_point(pid: u32, win_x: i32, win_y: i32) -> Result<Optio
     let result = bounded(
         async {
             let conn = shared_connection().await?;
-            let visited = match collect_visited(conn, pid).await? {
+            let visited = match collect_visited(&conn, pid).await? {
                 Some(v) => v,
                 None => return Ok(None),
             };
@@ -2419,7 +3452,7 @@ pub fn perform_action_at_screen_point(
         async {
             let conn = shared_connection().await?;
             let (visited, frame, _) =
-                match collect_visited_bounded(conn, pid, xid, None, None).await? {
+                match collect_visited_bounded(&conn, pid, xid, None, None).await? {
                     Some(walked) => walked,
                     None => return Ok(None),
                 };
@@ -2660,91 +3693,298 @@ async fn list_options(conn: &AccessibilityConnection, oref: &RawObjectRef) -> Ve
     options
 }
 
+fn parse_toggle_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "on" | "yes" | "checked" => Some(true),
+        "false" | "0" | "off" | "no" | "unchecked" => Some(false),
+        _ => None,
+    }
+}
+
+fn is_toggle_set_value_role(role: &str) -> bool {
+    matches!(
+        role.trim().to_ascii_lowercase().as_str(),
+        "check box"
+            | "checkbox"
+            | "radio button"
+            | "toggle button"
+            | "switch"
+            | "check menu item"
+            | "radio menu item"
+    )
+}
+
+async fn read_live_text(proxies: &atspi::proxy::proxy_ext::Proxies<'_>) -> Option<String> {
+    let tp = call(proxies.text()).await?.ok()?;
+    let count = call(tp.character_count()).await?.ok()?;
+    if count <= 0 {
+        return Some(String::new());
+    }
+    call(tp.get_text(0, count.min(65_536))).await?.ok()
+}
+
+async fn set_value_on_accessible(
+    conn: &AccessibilityConnection,
+    acc: &AccessibleProxy<'_>,
+    identity: Option<&AtspiIdentity>,
+    idx: usize,
+    value: &str,
+    attempt: &InputAttempt,
+) -> Result<()> {
+    let (role_r, state_r, ifaces_r) = tokio::join!(
+        call(acc.get_role_name()),
+        call(acc.get_state()),
+        call(acc.get_interfaces()),
+    );
+    let role = match role_r {
+        Some(Ok(r)) => r,
+        Some(Err(e)) => return Err(map_proxy_error("get_role_name failed", identity, e)),
+        None => return Err(anyhow!("get_role_name timed out for element {idx}")),
+    };
+    let ifaces = match ifaces_r {
+        Some(Ok(i)) => i,
+        Some(Err(e)) => return Err(map_proxy_error("get_interfaces failed", identity, e)),
+        None => return Err(anyhow!("get_interfaces timed out for element {idx}")),
+    };
+    let initial_state = match state_r {
+        Some(Ok(s)) => Some(s),
+        Some(Err(e)) => return Err(map_proxy_error("get_state failed", identity, e)),
+        None => None,
+    };
+    let role_lower = role.trim().to_ascii_lowercase();
+    let proxies = acc
+        .proxies()
+        .await
+        .map_err(|e| map_proxy_error("interface proxies unavailable", identity, e))?;
+
+    if role_lower == "combo box" {
+        let source = RawObjectRef {
+            name: acc.inner().destination().to_string(),
+            path: acc.inner().path().to_string(),
+        };
+        let options = list_options(conn, &source).await;
+        let names = options
+            .iter()
+            .map(|option| option.name.clone())
+            .collect::<Vec<_>>();
+        let index = match_option(&names, value).ok_or_else(|| {
+            anyhow!("not_settable: no unique combo option matching {value:?}; options: {names:?}")
+        })?;
+        let selection = proxies
+            .selection()
+            .await
+            .map_err(|e| anyhow!("not_settable: Selection unavailable: {e}"))?;
+        attempt.dispatch();
+        let selected_ok = selection
+            .select_child(options[index].index)
+            .await
+            .map_err(|e| map_proxy_error("Selection.SelectChild failed", identity, e))?;
+        if !selected_ok {
+            return Err(anyhow!(
+                "write_not_applied: Selection.SelectChild was refused"
+            ));
+        }
+        // Poll up to 5 x 40ms for the selection readback to settle.
+        let mut matched = false;
+        for poll in 0..=SET_VALUE_POLL_ATTEMPTS {
+            if let Some(Ok(child)) = call(selection.get_selected_child(0)).await {
+                if let Some(selected_ref) = RawObjectRef::from_atspi(&child) {
+                    if let Ok(selected_acc) = accessible_for(conn, &selected_ref).await {
+                        if matches!(call(selected_acc.name()).await, Some(Ok(ref n)) if n == &options[index].name)
+                        {
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if poll < SET_VALUE_POLL_ATTEMPTS {
+                tokio::time::sleep(SET_VALUE_POLL_INTERVAL).await;
+            }
+        }
+        if !matched {
+            return Err(anyhow!(
+                "write_not_applied: combo selection readback differs"
+            ));
+        }
+        return Ok(());
+    }
+
+    if is_toggle_set_value_role(&role_lower) {
+        let desired = parse_toggle_bool(value).ok_or_else(|| {
+            anyhow!("not_settable: expected boolean value for {role:?}, got {value:?}")
+        })?;
+        let current = initial_state
+            .as_ref()
+            .map(|s| s.contains(State::Checked) || s.contains(State::Pressed));
+        if current == Some(desired) {
+            return Ok(());
+        }
+        let ap = proxies
+            .action()
+            .await
+            .map_err(|e| map_proxy_error("not_settable: Action unavailable", identity, e))?;
+        let actions = read_action_names(&ap).await;
+        let chosen = activation_index(&role, &actions).ok_or_else(|| {
+            anyhow!("not_settable: toggle element {idx} advertises no safe activation action")
+        })?;
+        attempt.dispatch();
+        let accepted = ap
+            .do_action(chosen as i32)
+            .await
+            .map_err(|e| map_proxy_error("toggle doAction failed", identity, e))?;
+        if !accepted {
+            return Err(anyhow!("write_not_applied: toggle doAction returned false"));
+        }
+        let mut settled = false;
+        for poll in 0..=SET_VALUE_POLL_ATTEMPTS {
+            if let Some(Ok(state)) = call(acc.get_state()).await {
+                let now_checked = state.contains(State::Checked) || state.contains(State::Pressed);
+                if now_checked == desired {
+                    settled = true;
+                    break;
+                }
+            }
+            if poll < SET_VALUE_POLL_ATTEMPTS {
+                tokio::time::sleep(SET_VALUE_POLL_INTERVAL).await;
+            }
+        }
+        if !settled {
+            return Err(anyhow!(
+                "write_not_applied: toggle state did not settle to {desired}"
+            ));
+        }
+        return Ok(());
+    }
+
+    // SetValue is a focus-free accessibility operation. Do not call
+    // Component.GrabFocus here: GTK may activate and raise the entire
+    // toplevel in response, violating the background contract. Toolkits
+    // that expose EditableText only while focused must return an honest
+    // unsupported error rather than changing desktop focus implicitly.
+    if ifaces.contains(Interface::EditableText) {
+        if let Ok(et) = proxies.editable_text().await {
+            let can_readback =
+                ifaces.contains(Interface::Text) && !role_lower.contains("password");
+            let before = if can_readback {
+                read_live_text(&proxies).await
+            } else {
+                None
+            };
+            attempt.dispatch();
+            let accepted = et
+                .set_text_contents(value)
+                .await
+                .map_err(|e| map_proxy_error("SetTextContents failed", identity, e))?;
+            if !accepted {
+                return Err(anyhow!("AT-SPI SetTextContents returned false"));
+            }
+            if can_readback {
+                let mut last_read = None;
+                for poll in 0..=SET_VALUE_POLL_ATTEMPTS {
+                    if let Some(current) = read_live_text(&proxies).await {
+                        if current == value {
+                            return Ok(());
+                        }
+                        last_read = Some(current);
+                    }
+                    if poll < SET_VALUE_POLL_ATTEMPTS {
+                        tokio::time::sleep(SET_VALUE_POLL_INTERVAL).await;
+                    }
+                }
+                if let (Some(prev), Some(after)) = (before, last_read) {
+                    if prev == after && after != value {
+                        return Err(anyhow!(
+                            "write_not_applied: EditableText value did not change after SetTextContents"
+                        ));
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    if ifaces.contains(Interface::Value) {
+        let v: f64 = value
+            .parse()
+            .map_err(|_| anyhow!("value '{value}' is not numeric for a Value element"))?;
+        let value_proxy = proxies
+            .value()
+            .await
+            .map_err(|e| map_proxy_error("Value unavailable", identity, e))?;
+        let before = call(value_proxy.current_value()).await.and_then(Result::ok);
+        attempt.dispatch();
+        value_proxy
+            .set_current_value(v)
+            .await
+            .map_err(|e| map_proxy_error("setCurrentValue failed", identity, e))?;
+        let mut last_read = None;
+        for poll in 0..=SET_VALUE_POLL_ATTEMPTS {
+            if let Some(Ok(cur)) = call(value_proxy.current_value()).await {
+                if (cur - v).abs() <= 1e-6 {
+                    return Ok(());
+                }
+                last_read = Some(cur);
+            }
+            if poll < SET_VALUE_POLL_ATTEMPTS {
+                tokio::time::sleep(SET_VALUE_POLL_INTERVAL).await;
+            }
+        }
+        if let (Some(prev), Some(after)) = (before, last_read) {
+            if (prev - after).abs() <= 1e-6 && (after - v).abs() > 1e-6 {
+                return Err(anyhow!(
+                    "write_not_applied: Value did not change after setCurrentValue"
+                ));
+            }
+        }
+        return Ok(());
+    }
+
+    Err(anyhow!(
+        "element {idx} exposes neither EditableText nor Value"
+    ))
+}
+
 pub fn set_value(pid: u32, idx: usize, identity: Option<AtspiIdentity>, value: &str) -> Result<()> {
+    set_value_with_refetch(pid, idx, identity, None, value)
+}
+
+pub fn set_value_with_refetch(
+    pid: u32,
+    idx: usize,
+    identity: Option<AtspiIdentity>,
+    refetch: Option<&RefetchContext>,
+    value: &str,
+) -> Result<()> {
     let attempt = InputAttempt::default();
     attempt.finish(bounded(
         async {
             let conn = shared_connection().await?;
-            let visited = collect_visited(conn, pid)
+            if let Some(identity) = identity {
+                let refetch_deadline = tokio::time::Instant::now() + REFETCH_BUDGET;
+                return with_direct_identity_or_refetch(
+                    &conn,
+                    pid,
+                    &identity,
+                    refetch,
+                    refetch_deadline,
+                    |id| {
+                        let conn = conn.clone();
+                        let attempt = &attempt;
+                        async move {
+                            let acc = direct_accessible_for(&conn, pid, &id).await?;
+                            set_value_on_accessible(&conn, &acc, Some(&id), idx, value, attempt)
+                                .await
+                        }
+                    },
+                )
+                .await;
+            }
+            let visited = collect_visited(&conn, pid)
                 .await?
                 .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
-            let target = select_indexable_target(&visited, idx, identity.as_ref())?;
-
-            let proxies = target
-                .acc
-                .proxies()
-                .await
-                .map_err(|e| anyhow!("interface proxies unavailable: {e}"))?;
-
-            if target.role.trim().eq_ignore_ascii_case("combo box") {
-                let source = RawObjectRef {
-                    name: target.acc.inner().destination().to_string(),
-                    path: target.acc.inner().path().to_string(),
-                };
-                let options = list_options(conn, &source).await;
-                let names = options
-                    .iter()
-                    .map(|option| option.name.clone())
-                    .collect::<Vec<_>>();
-                let index = match_option(&names, value).ok_or_else(|| {
-                    anyhow!(
-                    "not_settable: no unique combo option matching {value:?}; options: {names:?}"
-                )
-                })?;
-                let selection = proxies
-                    .selection()
-                    .await
-                    .map_err(|e| anyhow!("not_settable: Selection unavailable: {e}"))?;
-                attempt.dispatch();
-                if !selection.select_child(options[index].index).await? {
-                    return Err(anyhow!(
-                        "write_not_applied: Selection.SelectChild was refused"
-                    ));
-                }
-                let child = selection.get_selected_child(0).await?;
-                let selected = RawObjectRef::from_atspi(&child)
-                    .ok_or_else(|| anyhow!("write_not_applied: selected option is unavailable"))?;
-                let selected = accessible_for(conn, &selected).await?;
-                if selected.name().await? != options[index].name {
-                    return Err(anyhow!(
-                        "write_not_applied: combo selection readback differs"
-                    ));
-                }
-                return Ok(());
-            }
-
-            // SetValue is a focus-free accessibility operation. Do not call
-            // Component.GrabFocus here: GTK may activate and raise the entire
-            // toplevel in response, violating the background contract. Toolkits
-            // that expose EditableText only while focused must return an honest
-            // unsupported error rather than changing desktop focus implicitly.
-            if let Ok(et) = proxies.editable_text().await {
-                // Replace whole contents (parity with the Windows/macOS set_value,
-                // which overwrite rather than insert at the caret).
-                attempt.dispatch();
-                if !et.set_text_contents(value).await? {
-                    return Err(anyhow!("AT-SPI SetTextContents returned false"));
-                }
-                return Ok(());
-            }
-            if target.has_value {
-                let v: f64 = value
-                    .parse()
-                    .map_err(|_| anyhow!("value '{value}' is not numeric for a Value element"))?;
-                let value_proxy = proxies
-                    .value()
-                    .await
-                    .map_err(|e| anyhow!("Value unavailable: {e}"))?;
-                attempt.dispatch();
-                value_proxy
-                    .set_current_value(v)
-                    .await
-                    .map_err(|e| anyhow!("setCurrentValue failed: {e}"))?;
-                return Ok(());
-            }
-            Err(anyhow!(
-                "element {idx} exposes neither EditableText nor Value"
-            ))
+            let target = select_indexable_target(&visited, idx, None)?;
+            set_value_on_accessible(&conn, &target.acc, None, idx, value, &attempt).await
         },
         || {
             Err(anyhow!(
@@ -2752,6 +3992,85 @@ pub fn set_value(pid: u32, idx: usize, identity: Option<AtspiIdentity>, value: &
             ))
         },
     ))
+}
+
+async fn read_state_from_accessible(
+    acc: &AccessibleProxy<'_>,
+    identity: Option<&AtspiIdentity>,
+    fields: &[String],
+) -> Result<serde_json::Value> {
+    let (role_r, states_r, ifaces_r) = tokio::join!(
+        acc.get_role_name(),
+        acc.get_state(),
+        acc.get_interfaces(),
+    );
+    let role = role_r.map_err(|e| map_proxy_error("get_role_name failed", identity, e))?;
+    let states = states_r.ok();
+    let interfaces = ifaces_r.map_err(|e| map_proxy_error("get_interfaces failed", identity, e))?;
+    let has_editable = interfaces.contains(Interface::EditableText);
+    let proxies = acc
+        .proxies()
+        .await
+        .map_err(|e| map_proxy_error("interface proxies unavailable", identity, e))?;
+    let mut result = serde_json::json!({"role": role, "editable": has_editable});
+    for field in fields {
+        let value = match field.as_str() {
+            "value" if interfaces.contains(Interface::Value) => match proxies.value().await {
+                Ok(value) => value
+                    .current_value()
+                    .await
+                    .ok()
+                    .map(|value| serde_json::json!(value)),
+                Err(_) => None,
+            },
+            "value"
+                if interfaces.contains(Interface::Text)
+                    && !role.to_ascii_lowercase().contains("password") =>
+            {
+                if let Ok(text) = proxies.text().await {
+                    if let Ok(count) = text.character_count().await {
+                        text.get_text(0, count)
+                            .await
+                            .ok()
+                            .map(serde_json::Value::String)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            "checked"
+                if role.contains("check")
+                    || role.contains("radio")
+                    || role.contains("toggle")
+                    || role.contains("switch") =>
+            {
+                states
+                    .as_ref()
+                    .filter(|state| !state.contains(State::Indeterminate))
+                    .map(|state| {
+                        serde_json::json!(
+                            state.contains(State::Checked) || state.contains(State::Pressed)
+                        )
+                    })
+            }
+            "selected" => states
+                .as_ref()
+                .filter(|state| state.contains(State::Selectable))
+                .map(|state| serde_json::json!(state.contains(State::Selected))),
+            "expanded" => states
+                .as_ref()
+                .filter(|state| state.contains(State::Expandable))
+                .map(|state| serde_json::json!(state.contains(State::Expanded))),
+            _ => None,
+        };
+        if let Some(value) = value {
+            result[field] = value;
+        }
+    }
+    result["readable"] = serde_json::json!(fields.iter().any(|field| result.get(field).is_some()));
+    Ok(result)
 }
 
 pub(crate) fn read_element_state(
@@ -2763,106 +4082,109 @@ pub(crate) fn read_element_state(
     fields: &[String],
     deadline: std::time::Instant,
 ) -> Result<serde_json::Value> {
+    read_element_state_with_refetch(pid, xid, index, identity, None, focused, fields, deadline)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_element_state_with_refetch(
+    pid: u32,
+    xid: u64,
+    index: Option<usize>,
+    identity: Option<AtspiIdentity>,
+    refetch: Option<&RefetchContext>,
+    focused: bool,
+    fields: &[String],
+    deadline: std::time::Instant,
+) -> Result<serde_json::Value> {
     runtime().block_on(async {
-        tokio::time::timeout(
-            deadline.saturating_duration_since(std::time::Instant::now()),
-            async {
-                if !crate::x11::window_belongs_to_pid(xid, pid) {
-                    return Err(anyhow!("window is no longer owned by the requested pid"));
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let tokio_deadline = tokio::time::Instant::now() + remaining;
+        tokio::time::timeout(remaining, async {
+            if !crate::x11::window_belongs_to_pid(xid, pid) {
+                return Err(anyhow!("window is no longer owned by the requested pid"));
+            }
+            let conn = shared_connection().await?;
+            if let (Some(_), Some(identity)) = (index, identity) {
+                return with_direct_identity_or_refetch(
+                    &conn,
+                    pid,
+                    &identity,
+                    refetch,
+                    tokio_deadline,
+                    |id| {
+                        let conn = conn.clone();
+                        async move {
+                            let acc = direct_accessible_for(&conn, pid, &id).await?;
+                            read_state_from_accessible(&acc, Some(&id), fields).await
+                        }
+                    },
+                )
+                .await;
+            }
+            let (visited, frame, _) = collect_visited_bounded(&conn, pid, xid, None, None)
+                .await?
+                .ok_or_else(|| anyhow!("no AT-SPI application"))?;
+            let frame = frame.ok_or_else(|| anyhow!("window has no exact AT-SPI frame"))?;
+            let target = if let Some(index) = index {
+                let target = select_indexable_target_in_frame(&visited, index, None, Some(frame))?;
+                if target.frame_ordinal != frame {
+                    return Err(anyhow!("element belongs to another window"));
                 }
-                let conn = shared_connection().await?;
-                let (visited, frame, _) = collect_visited_bounded(conn, pid, xid, None, None)
-                    .await?
-                    .ok_or_else(|| anyhow!("no AT-SPI application"))?;
-                let frame = frame.ok_or_else(|| anyhow!("window has no exact AT-SPI frame"))?;
-                let target = if let Some(index) = index {
-                    let target = select_indexable_target_in_frame(
-                        &visited,
-                        index,
-                        identity.as_ref(),
-                        Some(frame),
-                    )?;
-                    if target.frame_ordinal != frame {
-                        return Err(anyhow!("element belongs to another window"));
-                    }
-                    target
-                } else if focused {
-                    visited
-                        .iter()
-                        .find(|node| {
-                            node.frame_ordinal == frame && node.focused && node.has_editable
-                        })
-                        .ok_or_else(|| anyhow!("no focused editable in requested window"))?
-                } else {
-                    return Err(anyhow!("element token or focused:true is required"));
-                };
-                let role = target.acc.get_role_name().await?;
-                let states = target.acc.get_state().await.ok();
-                let interfaces = target.acc.get_interfaces().await?;
-                let proxies = target.acc.proxies().await?;
-                let mut result = serde_json::json!({"role":role, "editable":target.has_editable});
-                for field in fields {
-                    let value = match field.as_str() {
-                        "value" if interfaces.contains(Interface::Value) => {
-                            match proxies.value().await {
-                                Ok(value) => value
-                                    .current_value()
-                                    .await
-                                    .ok()
-                                    .map(|value| serde_json::json!(value)),
-                                Err(_) => None,
-                            }
-                        }
-                        "value"
-                            if interfaces.contains(Interface::Text)
-                                && !role.to_ascii_lowercase().contains("password") =>
-                        {
-                            if let Ok(text) = proxies.text().await {
-                                if let Ok(count) = text.character_count().await {
-                                    text.get_text(0, count)
-                                        .await
-                                        .ok()
-                                        .map(serde_json::Value::String)
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        }
-                        "checked"
-                            if role.contains("check")
-                                || role.contains("radio")
-                                || role.contains("toggle")
-                                || role.contains("switch") =>
-                        {
-                            states
-                                .as_ref()
-                                .filter(|state| !state.contains(State::Indeterminate))
-                                .map(|state| serde_json::json!(state.contains(State::Checked)))
-                        }
-                        "selected" => states
-                            .as_ref()
-                            .filter(|state| state.contains(State::Selectable))
-                            .map(|state| serde_json::json!(state.contains(State::Selected))),
-                        "expanded" => states
-                            .as_ref()
-                            .filter(|state| state.contains(State::Expandable))
-                            .map(|state| serde_json::json!(state.contains(State::Expanded))),
-                        _ => None,
-                    };
-                    if let Some(value) = value {
-                        result[field] = value;
-                    }
-                }
-                result["readable"] =
-                    serde_json::json!(fields.iter().any(|field| result.get(field).is_some()));
-                Ok(result)
-            },
-        )
+                target
+            } else if focused {
+                visited
+                    .iter()
+                    .find(|node| node.frame_ordinal == frame && node.focused && node.has_editable)
+                    .ok_or_else(|| anyhow!("no focused editable in requested window"))?
+            } else {
+                return Err(anyhow!("element token or focused:true is required"));
+            };
+            read_state_from_accessible(&target.acc, None, fields).await
+        })
         .await
         .map_err(|_| anyhow!("element read timed out"))?
     })
+}
+
+async fn get_bounds_from_accessible(
+    acc: &AccessibleProxy<'_>,
+    identity: Option<&AtspiIdentity>,
+    pid: u32,
+    xid: u64,
+    window_title: Option<&str>,
+    idx: usize,
+) -> Result<(i32, i32, u32, u32)> {
+    let ifaces = match call(acc.get_interfaces()).await {
+        Some(Ok(i)) => i,
+        Some(Err(e)) => return Err(map_proxy_error("get_interfaces failed", identity, e)),
+        None => return Err(anyhow!("get_interfaces timed out for element {idx}")),
+    };
+    if !ifaces.contains(Interface::Component) {
+        return Err(anyhow!("element {idx} exposes no Component interface"));
+    }
+    let comp = acc
+        .proxies()
+        .await
+        .map_err(|e| map_proxy_error("interface proxies unavailable", identity, e))?
+        .component()
+        .await
+        .map_err(|e| map_proxy_error("Component unavailable", identity, e))?;
+    match window_to_screen_offset(pid, xid, window_title) {
+        Some((ox, oy)) => {
+            let (x, y, w, h) = comp
+                .get_extents(CoordType::Window)
+                .await
+                .map_err(|e| map_proxy_error("getExtents failed", identity, e))?;
+            Ok((x + ox, y + oy, w.max(0) as u32, h.max(0) as u32))
+        }
+        None => {
+            let (x, y, w, h) = comp
+                .get_extents(CoordType::Screen)
+                .await
+                .map_err(|e| map_proxy_error("getExtents failed", identity, e))?;
+            Ok((x, y, w.max(0) as u32, h.max(0) as u32))
+        }
+    }
 }
 
 pub fn get_element_bounds(
@@ -2879,10 +4201,41 @@ pub(crate) fn get_element_bounds_in_window(
     xid: u64,
     identity: Option<AtspiIdentity>,
 ) -> Result<(i32, i32, u32, u32)> {
+    get_element_bounds_in_window_with_refetch(pid, idx, xid, identity, None)
+}
+
+pub(crate) fn get_element_bounds_in_window_with_refetch(
+    pid: u32,
+    idx: usize,
+    xid: u64,
+    identity: Option<AtspiIdentity>,
+    refetch: Option<&RefetchContext>,
+) -> Result<(i32, i32, u32, u32)> {
     bounded(
         async {
+            if xid != 0 && !crate::x11::window_belongs_to_pid(xid, pid) {
+                return Err(anyhow!("window {xid} is not owned by pid {pid}"));
+            }
             let conn = shared_connection().await?;
-            let (visited, only_frame, _) = collect_visited_bounded(conn, pid, xid, None, None)
+            if let Some(identity) = identity {
+                let refetch_deadline = tokio::time::Instant::now() + REFETCH_BUDGET;
+                return with_direct_identity_or_refetch(
+                    &conn,
+                    pid,
+                    &identity,
+                    refetch,
+                    refetch_deadline,
+                    |id| {
+                        let conn = conn.clone();
+                        async move {
+                            let acc = direct_accessible_for(&conn, pid, &id).await?;
+                            get_bounds_from_accessible(&acc, Some(&id), pid, xid, None, idx).await
+                        }
+                    },
+                )
+                .await;
+            }
+            let (visited, only_frame, _) = collect_visited_bounded(&conn, pid, xid, None, None)
                 .await?
                 .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
             if xid != 0 && only_frame.is_none() {
@@ -2890,10 +4243,7 @@ pub(crate) fn get_element_bounds_in_window(
                     "window {xid} could not be correlated to an AT-SPI frame"
                 ));
             }
-            // GTK exposes popup items under both the main frame and the popup.
-            // Resolve identities within the window that this operation named.
-            let target =
-                select_indexable_target_in_frame(&visited, idx, identity.as_ref(), only_frame)?;
+            let target = select_indexable_target_in_frame(&visited, idx, None, only_frame)?;
             if xid != 0 && only_frame != Some(target.frame_ordinal) {
                 return Err(anyhow!("element {idx} does not belong to window {xid}"));
             }
@@ -2908,9 +4258,6 @@ pub(crate) fn get_element_bounds_in_window(
                 .component()
                 .await
                 .map_err(|e| anyhow!("Component unavailable: {e}"))?;
-            // Prefer WINDOW coords + a deterministic screen offset — fixes GTK4,
-            // whose CoordType::Screen collapses every element to (0,0). Fall back to
-            // Screen when no X11 window resolves (offset is None).
             match window_to_screen_offset(pid, xid, None) {
                 Some((ox, oy)) => {
                     let (x, y, w, h) = comp
@@ -2933,6 +4280,179 @@ pub(crate) fn get_element_bounds_in_window(
                 "get_element_bounds timed out for pid {pid} (app unresponsive to AT-SPI)"
             ))
         },
+    )
+}
+
+fn bounds_center_in_window(
+    elem_bounds: (i32, i32, i32, i32),
+    window_bounds: Option<(i32, i32, i32, i32)>,
+) -> bool {
+    let (ex, ey, ew, eh) = elem_bounds;
+    if ex == i32::MIN || ey == i32::MIN || ew <= 0 || eh <= 0 {
+        return false;
+    }
+    let Some((wx, wy, ww, wh)) = window_bounds else {
+        return true;
+    };
+    if ww <= 0 || wh <= 0 {
+        return true;
+    }
+    let cx = ex + ew / 2;
+    let cy = ey + eh / 2;
+    cx >= wx && cx < wx + ww && cy >= wy && cy < wy + wh
+}
+
+/// Ask an AT-SPI element to scroll itself into view via
+/// `Component.ScrollTo(ScrollType::Anywhere)`, wait 80ms for layout to settle,
+/// and return its fresh live screen extents `(x, y, width, height)` if valid
+/// (and centered within `window_bounds` when provided).
+pub fn scroll_element_into_view(
+    pid: u32,
+    window_title: Option<&str>,
+    window_bounds: Option<(i32, i32, i32, i32)>,
+    identity: &AtspiIdentity,
+) -> anyhow::Result<Option<(i32, i32, i32, i32)>> {
+    let identity = identity.clone();
+    let window_title = window_title.map(str::to_owned);
+    bounded(
+        async move {
+            let conn = shared_connection().await?;
+            let acc = direct_accessible_for(&conn, pid, &identity).await?;
+            let proxies = acc
+                .proxies()
+                .await
+                .map_err(|e| classify_zbus_error("interface proxies unavailable", &identity, e))?;
+            let comp = proxies
+                .component()
+                .await
+                .map_err(|e| classify_zbus_error("Component unavailable", &identity, e))?;
+            match call(comp.scroll_to(ScrollType::Anywhere)).await {
+                Some(Ok(_)) => {}
+                Some(Err(e)) => {
+                    return Err(classify_zbus_error("Component.ScrollTo failed", &identity, e));
+                }
+                None => return Err(anyhow!("Component.ScrollTo timed out")),
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let (x, y, w, h) = match window_to_screen_offset(pid, 0, window_title.as_deref()) {
+                Some((ox, oy)) => {
+                    let (x, y, w, h) = comp
+                        .get_extents(CoordType::Window)
+                        .await
+                        .map_err(|e| classify_zbus_error("getExtents failed", &identity, e))?;
+                    (x + ox, y + oy, w, h)
+                }
+                None => comp
+                    .get_extents(CoordType::Screen)
+                    .await
+                    .map_err(|e| classify_zbus_error("getExtents failed", &identity, e))?,
+            };
+            if bounds_center_in_window((x, y, w, h), window_bounds) {
+                Ok(Some((x, y, w, h)))
+            } else {
+                Ok(None)
+            }
+        },
+        || Err(anyhow!("scroll_element_into_view timed out for pid {pid}")),
+    )
+}
+
+/// Find the unique Unicode character range `(start_char, end_char)` of `needle`
+/// inside `haystack` (AT-SPI `Text` selection offsets count Unicode scalar
+/// values, not UTF-8 bytes).
+fn find_unique_char_range(haystack: &str, needle: &str) -> Result<(i32, i32)> {
+    if needle.is_empty() {
+        anyhow::bail!("select_text target text must not be empty");
+    }
+    let mut matches = haystack.match_indices(needle);
+    let Some((byte_start, _)) = matches.next() else {
+        anyhow::bail!("text {needle:?} was not found in element");
+    };
+    let extra = matches.count();
+    if extra > 0 {
+        anyhow::bail!(
+            "text {needle:?} is ambiguous in element ({} matches)",
+            extra + 1
+        );
+    }
+    let start_char = haystack[..byte_start].chars().count();
+    let end_char = start_char + needle.chars().count();
+    let start_i32 = i32::try_from(start_char)
+        .map_err(|_| anyhow!("text selection start offset overflows i32"))?;
+    let end_i32 = i32::try_from(end_char)
+        .map_err(|_| anyhow!("text selection end offset overflows i32"))?;
+    Ok((start_i32, end_i32))
+}
+
+/// Select a unique substring `text` inside an element via the AT-SPI `Text`
+/// interface (`GetText` → unique character range → `SetSelection`/`AddSelection`).
+pub fn select_text_in_element(
+    pid: u32,
+    identity: &AtspiIdentity,
+    text: &str,
+) -> anyhow::Result<()> {
+    if text.is_empty() {
+        anyhow::bail!("select_text target text must not be empty");
+    }
+    let identity = identity.clone();
+    let needle = text.to_owned();
+    bounded(
+        async move {
+            let conn = shared_connection().await?;
+            let acc = direct_accessible_for(&conn, pid, &identity).await?;
+            let proxies = acc
+                .proxies()
+                .await
+                .map_err(|e| classify_zbus_error("interface proxies unavailable", &identity, e))?;
+            let tp = proxies
+                .text()
+                .await
+                .map_err(|e| classify_zbus_error("Text interface unavailable", &identity, e))?;
+            let count = tp
+                .character_count()
+                .await
+                .map_err(|e| classify_zbus_error("Text.CharacterCount failed", &identity, e))?;
+            if count <= 0 {
+                anyhow::bail!("element contains no text");
+            }
+            let full_text = tp
+                .get_text(0, count)
+                .await
+                .map_err(|e| classify_zbus_error("Text.GetText failed", &identity, e))?;
+            let (start, end) = find_unique_char_range(&full_text, &needle)?;
+            let n_selections = call(tp.get_n_selections())
+                .await
+                .and_then(Result::ok)
+                .unwrap_or(0);
+            if n_selections > 0 {
+                if matches!(tp.set_selection(0, start, end).await, Ok(true)) {
+                    return Ok(());
+                }
+                for sel_idx in (0..n_selections).rev() {
+                    let _ = tp.remove_selection(sel_idx).await;
+                }
+                let added = tp
+                    .add_selection(start, end)
+                    .await
+                    .map_err(|e| classify_zbus_error("Text.AddSelection failed", &identity, e))?;
+                if added {
+                    return Ok(());
+                }
+            } else {
+                let added = tp
+                    .add_selection(start, end)
+                    .await
+                    .map_err(|e| classify_zbus_error("Text.AddSelection failed", &identity, e))?;
+                if added {
+                    return Ok(());
+                }
+                if matches!(tp.set_selection(0, start, end).await, Ok(true)) {
+                    return Ok(());
+                }
+            }
+            Err(anyhow!("AT-SPI Text selection was refused"))
+        },
+        || Err(anyhow!("select_text_in_element timed out for pid {pid}")),
     )
 }
 
@@ -3040,7 +4560,7 @@ fn parse_gtk_frame_extents(vals: &[u32]) -> Option<(i32, i32)> {
 /// extents, so we return `None` for them — callers keep the unchanged Screen
 /// path and the WINDOW reconstruction can never regress a toolkit that was
 /// already correct. Also returns `None` when no X11 window resolves.
-fn window_to_screen_offset(pid: u32, xid: u64, _title: Option<&str>) -> Option<(i32, i32)> {
+fn window_to_screen_offset(pid: u32, xid: u64, title: Option<&str>) -> Option<(i32, i32)> {
     // GTK3 Screen coordinates already include the CSD inset. GTK4's broken
     // Screen provider still needs the Window reconstruction below.
     if std::fs::read_to_string(format!("/proc/{pid}/maps"))
@@ -3049,13 +4569,17 @@ fn window_to_screen_offset(pid: u32, xid: u64, _title: Option<&str>) -> Option<(
         return None;
     }
     // Resolve a usable window xid. `xid == 0` means "no hint" (get_element_bounds
-    // has no window context); fall back to this pid's first window — the same
-    // convention resolve_element_local_coords uses. Guard the 0 case explicitly:
+    // has no window context); prefer a unique title match if supplied, else fall
+    // back to this pid's first window. Guard the 0 case explicitly:
     // x11_window_origin(0) would resolve the *root* window to (0,0), not None.
     let win_xid = if xid != 0 {
         xid
     } else {
-        crate::x11::list_windows(Some(pid)).first().map(|w| w.xid)?
+        let windows = crate::x11::list_windows(Some(pid));
+        title
+            .filter(|t| !t.trim().is_empty())
+            .and_then(|t| windows.iter().find(|w| w.title == t).map(|w| w.xid))
+            .or_else(|| windows.first().map(|w| w.xid))?
     };
     // `?` here is the GTK gate: no _GTK_FRAME_EXTENTS → non-GTK toolkit → keep
     // the legacy Screen path (which those toolkits report correctly).
@@ -3270,6 +4794,7 @@ mod frame_correlation_tests {
             app_name: "Google-chrome".to_owned(),
             title: "Cua - Google Chrome".to_owned(),
             is_on_screen: true,
+            minimized: false,
             z_index: Some(3),
             x,
             y,
@@ -3429,7 +4954,7 @@ mod coord_tests {
             async {
                 let conn = super::shared_connection().await?;
                 let (mut visited, frame, _) =
-                    super::collect_visited_bounded(conn, pid, xid, None, None)
+                    super::collect_visited_bounded(&conn, pid, xid, None, None)
                         .await?
                         .expect("fixture application");
                 let frame = frame.expect("fixture window correlation");
@@ -3940,5 +5465,91 @@ mod coord_tests {
             "activate".to_owned(),
         ];
         assert_eq!(activation_index("button", &sparse), Some(2));
+    }
+
+    #[test]
+    fn stale_atspi_error_detection_matches_typed_and_dbus_errors() {
+        let typed: anyhow::Error = super::StaleAtspiElement("gone".into()).into();
+        assert!(super::is_stale_atspi_error(&typed));
+        let wrapped = typed.context("while clicking element");
+        assert!(super::is_stale_atspi_error(&wrapped));
+
+        for msg in [
+            "org.freedesktop.DBus.Error.UnknownObject: No such object",
+            "org.freedesktop.DBus.Error.UnknownInterface: Interface missing",
+            "org.freedesktop.DBus.Error.ServiceUnknown: The name :1.42 was not provided",
+        ] {
+            let err = anyhow::anyhow!("{msg}");
+            assert!(super::is_stale_atspi_error(&err), "expected stale: {msg}");
+        }
+
+        assert!(!super::is_stale_atspi_error(&anyhow::anyhow!(
+            "doAction returned false"
+        )));
+    }
+
+    #[test]
+    fn parse_toggle_bool_accepts_standard_truthy_and_falsy_strings() {
+        for truthy in ["true", "TRUE", "1", "on", "yes", "checked"] {
+            assert_eq!(super::parse_toggle_bool(truthy), Some(true));
+        }
+        for falsy in ["false", "FALSE", "0", "off", "no", "unchecked"] {
+            assert_eq!(super::parse_toggle_bool(falsy), Some(false));
+        }
+        assert_eq!(super::parse_toggle_bool("maybe"), None);
+    }
+
+    #[test]
+    fn find_unique_char_range_uses_unicode_char_offsets_and_rejects_ambiguous() {
+        // Multi-byte UTF-8 prefix ("héllo ") has 6 chars (7 bytes) before "world".
+        assert_eq!(
+            super::find_unique_char_range("héllo world!", "world").unwrap(),
+            (6, 11)
+        );
+        // CJK characters count as 1 char each (3 bytes each).
+        assert_eq!(
+            super::find_unique_char_range("前缀目标后缀", "目标").unwrap(),
+            (2, 4)
+        );
+        assert!(super::find_unique_char_range("alpha beta", "gamma").is_err());
+        assert!(super::find_unique_char_range("foo bar foo", "foo").is_err());
+        assert!(super::find_unique_char_range("anything", "").is_err());
+    }
+
+    #[test]
+    fn bounds_center_in_window_validates_live_extents() {
+        let win = Some((100, 100, 800, 600));
+        assert!(super::bounds_center_in_window((200, 200, 50, 30), win));
+        assert!(!super::bounds_center_in_window((200, 900, 50, 30), win));
+        assert!(!super::bounds_center_in_window((i32::MIN, 0, 50, 30), win));
+        assert!(!super::bounds_center_in_window((200, 200, 0, 30), win));
+        assert!(super::bounds_center_in_window((200, 200, 50, 30), None));
+    }
+
+    #[test]
+    fn text_interface_policy_skips_hypertext_containers_but_keeps_leaf_and_editable() {
+        assert!(!super::should_read_text_interface("panel", true, false, 3));
+        assert!(!super::should_read_text_interface("section", true, false, 1));
+        assert!(!super::should_read_text_interface("frame", true, false, 2));
+        assert!(!super::should_read_text_interface("landmark", true, false, 4));
+        // Leaf containers (no children) and editable containers still read Text.
+        assert!(super::should_read_text_interface("section", true, false, 0));
+        assert!(super::should_read_text_interface("panel", true, true, 3));
+        assert!(super::should_read_text_interface("entry", true, true, 0));
+        assert!(super::should_read_text_interface("push button", true, false, 1));
+        assert!(super::should_read_text_interface("label", true, false, 0));
+        assert!(!super::should_read_text_interface("password text", true, true, 0));
+    }
+
+    #[test]
+    fn embedded_object_placeholder_stripping_and_spacing_dedup() {
+        assert_eq!(super::strip_embedded_object_placeholders("\u{FFFC}\u{FFFC}"), "");
+        assert_eq!(
+            super::strip_embedded_object_placeholders(" \u{FFFC}Status\u{FFFC} "),
+            "Status"
+        );
+        assert!(super::same_non_whitespace_text("Search (Ctrl+F)", "Search(Ctrl+F)"));
+        assert!(super::same_non_whitespace_text("AI 搜索或提问", "AI搜索或提问"));
+        assert!(!super::same_non_whitespace_text("Save", "Cancel"));
     }
 }

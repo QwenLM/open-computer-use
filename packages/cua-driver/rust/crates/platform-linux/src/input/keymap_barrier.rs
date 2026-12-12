@@ -27,7 +27,7 @@ pub(super) struct KeymapBarrier<'a> {
     window: u32,
     root: u32,
     protocols: u32,
-    words: [u32; 5],
+    ping: u32,
     focused_client: Option<u32>,
 }
 
@@ -78,19 +78,12 @@ impl<'a> KeymapBarrier<'a> {
                     &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY),
                 )?
                 .check()?;
-                let nonce = uuid::Uuid::new_v4().as_u128();
                 return Ok(Self {
                     conn,
                     window,
                     root: tree.root,
                     protocols,
-                    words: [
-                        ping,
-                        nonce as u32,
-                        window,
-                        (nonce >> 32) as u32,
-                        (nonce >> 64) as u32,
-                    ],
+                    ping,
                     focused_client: target.is_none().then_some(owner),
                 });
             }
@@ -119,7 +112,15 @@ impl<'a> KeymapBarrier<'a> {
 
     fn wait_inner(&self) -> Result<()> {
         self.check_focus()?;
-        let request = ClientMessageEvent::new(32, self.window, self.protocols, self.words);
+        let nonce = uuid::Uuid::new_v4().as_u128();
+        let words = [
+            self.ping,
+            nonce as u32,
+            self.window,
+            (nonce >> 32) as u32,
+            (nonce >> 64) as u32,
+        ];
+        let request = ClientMessageEvent::new(32, self.window, self.protocols, words);
         self.conn
             .send_event(false, self.window, EventMask::NO_EVENT, request)?
             .check()?;
@@ -131,7 +132,7 @@ impl<'a> KeymapBarrier<'a> {
                     if event.window == self.root
                         && event.format == 32
                         && event.type_ == self.protocols
-                        && event.data.as_data32() == self.words
+                        && event.data.as_data32() == words
                     {
                         self.check_focus()?;
                         return Ok(());
