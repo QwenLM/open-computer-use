@@ -6,7 +6,10 @@ use cua_driver_core::observation_revision::{
     ObservationRevisionRequest, ObservationRevisionResult, ObservationSessionIdentity,
 };
 
-use super::{format_revision_body, AtspiBackend, AtspiIdentity, AtspiNode, AtspiTreeResult};
+use super::{
+    format_app_revision_body, format_revision_body, AtspiBackend, AtspiIdentity, AtspiNode,
+    AtspiTreeResult,
+};
 
 const RETAINED_REVISIONS: usize = 8;
 const MAX_LINEAGES: usize = 64;
@@ -149,9 +152,13 @@ impl LinuxObservationRevisions {
             store.remove(&key);
             return transient_full(&tree.nodes, FullResyncReason::ProviderInvalidated, request);
         }
+        let app_context = request.projection_version
+            == cua_driver_core::observation_revision::APP_ACCESSIBILITY_PROJECTION_VERSION;
         if !store.lineages.contains_key(&key) {
             store.ensure_capacity();
-            store.lineages.insert(key.clone(), LinuxLineage::new(request.projection_version == cua_driver_core::observation_revision::APP_ACCESSIBILITY_PROJECTION_VERSION)?);
+            store
+                .lineages
+                .insert(key.clone(), LinuxLineage::new(app_context)?);
         }
         store.touch(&key);
         let lineage = store.lineages.get_mut(&key).expect("inserted above");
@@ -162,7 +169,11 @@ impl LinuxObservationRevisions {
             .map(|(node, identity)| CapturedNode {
                 identity,
                 depth: node.depth,
-                body: format_revision_body(node),
+                body: if app_context {
+                    format_app_revision_body(node)
+                } else {
+                    format_revision_body(node)
+                },
                 actionable_index: node.element_index,
             })
             .collect::<Vec<_>>();
@@ -240,13 +251,19 @@ fn transient_full(
     reason: FullResyncReason,
     request: &ObservationRevisionRequest,
 ) -> Result<ObservationRevisionResult, String> {
+    let app_context = request.projection_version
+        == cua_driver_core::observation_revision::APP_ACCESSIBILITY_PROJECTION_VERSION;
     let captured = nodes
         .iter()
         .enumerate()
         .map(|(identity, node)| CapturedNode {
             identity,
             depth: node.depth,
-            body: format_revision_body(node),
+            body: if app_context {
+                format_app_revision_body(node)
+            } else {
+                format_revision_body(node)
+            },
             actionable_index: node.element_index,
         })
         .collect::<Vec<_>>();
@@ -255,9 +272,7 @@ fn transient_full(
         RETAINED_REVISIONS,
     )
     .map_err(|error| error.to_string())?;
-    if request.projection_version
-        == cua_driver_core::observation_revision::APP_ACCESSIBILITY_PROJECTION_VERSION
-    {
+    if app_context {
         lineage = lineage.for_app();
     }
     lineage
@@ -297,21 +312,13 @@ mod tests {
             element_index: Some(0),
             role: "button".into(),
             name: Some(name.into()),
-            value: None,
-            checked: None,
             enabled: Some(true),
-            selected: None,
-            focused: None,
-            description: None,
             actions: vec!["click".into()],
-            element_key: 0,
-            depth: 0,
-            parent_element_index: None,
-            in_web_content: false,
             identity: Some(AtspiIdentity {
                 unique_owner: ":1.5".into(),
                 object_path: path.into(),
             }),
+            ..Default::default()
         }
     }
 
@@ -333,7 +340,13 @@ mod tests {
     #[test]
     fn app_projection_retains_numeric_ids_without_rendering_private_tokens() {
         let revisions = LinuxObservationRevisions::new();
-        let capture = tree(vec![node("/button", "Save")]);
+        let mut save = node("/button", "Save");
+        save.description = Some("Persist document".into());
+        save.accessible_id = Some("save-btn".into());
+        save.expanded = Some(false);
+        save.in_web_content = true;
+        save.actions = vec!["click".into(), "showContextMenu".into()];
+        let capture = tree(vec![save]);
         let mut req = request(None);
         req.projection_version =
             cua_driver_core::observation_revision::APP_ACCESSIBILITY_PROJECTION_VERSION.into();
@@ -343,6 +356,11 @@ mod tests {
         assert!(first.stable_element_ids);
         assert!(first.text.contains("[0]"));
         assert!(!first.text.contains("rv1:"));
+        assert!(first.text.contains("desc=\"Persist document\""));
+        assert!(first.text.contains("id=save-btn"));
+        assert!(first.text.contains("collapsed"));
+        assert!(!first.text.contains("showContextMenu"));
+        assert!(!first.text.contains("in_web_content"));
         req.base_revision_id = Some(first.revision_id.clone());
         let second = revisions
             .observe(session(), 10, 20, 100, 10, &capture, &req)

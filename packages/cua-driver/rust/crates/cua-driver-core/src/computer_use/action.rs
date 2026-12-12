@@ -206,18 +206,24 @@ pub(super) fn acknowledge(
                 ActionTransport::MacosCgEventHid
                     | ActionTransport::WindowsSendInput
                     | ActionTransport::LinuxXTest
-                    | ActionTransport::LinuxUinput
             ) && r.actual_delivery == Some(ActualDelivery::Foreground)
         }) {
             ("delivered_unverified", None)
         } else if record.is_some_and(|r| {
             matches!(
                 r.transport,
-                ActionTransport::MacosCgEventPid | ActionTransport::WindowsTargetedInjection
+                ActionTransport::MacosCgEventPid
+                    | ActionTransport::WindowsTargetedInjection
+                    | ActionTransport::LinuxUinput
             ) && matches!(
                 r.actual_delivery,
                 Some(ActualDelivery::Background | ActualDelivery::Foreground)
             )
+        }) {
+            ("delivered_unverified", None)
+        } else if record.is_some_and(|r| {
+            r.transport == ActionTransport::LinuxPty
+                && r.actual_delivery == Some(ActualDelivery::Background)
         }) {
             ("delivered_unverified", None)
         } else if record.is_some_and(|r| {
@@ -332,6 +338,48 @@ mod tests {
                 ActionTransport::LinuxXSendEvent,
                 ActualDelivery::Background,
                 "delivery_uncertain",
+                true,
+            ),
+            (
+                ActionTransport::LinuxUinput,
+                ActualDelivery::Background,
+                "delivered_unverified",
+                false,
+            ),
+            (
+                ActionTransport::LinuxUinput,
+                ActualDelivery::Foreground,
+                "delivered_unverified",
+                false,
+            ),
+            (
+                ActionTransport::LinuxUinput,
+                ActualDelivery::Unknown,
+                "unknown",
+                true,
+            ),
+            (
+                ActionTransport::LinuxPty,
+                ActualDelivery::Background,
+                "delivered_unverified",
+                false,
+            ),
+            (
+                ActionTransport::LinuxPty,
+                ActualDelivery::Unknown,
+                "unknown",
+                true,
+            ),
+            (
+                ActionTransport::LinuxXTest,
+                ActualDelivery::Foreground,
+                "delivered_unverified",
+                false,
+            ),
+            (
+                ActionTransport::LinuxXTest,
+                ActualDelivery::Unknown,
+                "unknown",
                 true,
             ),
         ] {

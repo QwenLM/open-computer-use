@@ -12,6 +12,89 @@ use cua_driver_core::element_token::{ResolvedElement, SnapshotBinding};
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
+/// Structural identity signature used strictly for bounded dual-unique live
+/// AT-SPI refetch when a cached `AtspiIdentity` becomes stale (`UnknownObject` /
+/// `UnknownInterface` / `ServiceUnknown`). Deliberately excludes transient
+/// value/focus state while requiring exact role + identifying metadata equality.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElementRefetchSignature {
+    pub role: String,
+    pub name: String,
+    pub accessible_id: Option<String>,
+    pub description: Option<String>,
+}
+
+impl ElementRefetchSignature {
+    pub fn from_node(node: &AtspiNode) -> Self {
+        Self::from_parts(
+            &node.role,
+            node.name.as_deref().unwrap_or_default(),
+            node.accessible_id.as_deref(),
+            node.description.as_deref(),
+        )
+    }
+
+    pub(crate) fn from_parts(
+        role: &str,
+        name: &str,
+        accessible_id: Option<&str>,
+        description: Option<&str>,
+    ) -> Self {
+        Self {
+            role: role.trim().to_owned(),
+            name: name.trim().to_owned(),
+            accessible_id: accessible_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            description: description
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        }
+    }
+
+    /// Never refetch anonymous unlabeled controls (e.g. unnamed panel/button).
+    pub fn has_identifying_anchor(&self) -> bool {
+        !self.name.trim().is_empty()
+            || self
+                .accessible_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .description
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+}
+
+/// Pure dual-unique refetch selector: succeeds ONLY when the target signature
+/// carries a non-empty anchor, appears exactly once in `old_signatures`, and
+/// appears exactly once in `fresh_signatures`.
+pub fn select_unique_refetch_index(
+    old_signatures: &[ElementRefetchSignature],
+    target_index: usize,
+    fresh_signatures: &[ElementRefetchSignature],
+) -> Option<usize> {
+    let target = old_signatures.get(target_index)?;
+    if !target.has_identifying_anchor() {
+        return None;
+    }
+    if old_signatures.iter().filter(|sig| *sig == target).count() != 1 {
+        return None;
+    }
+    let mut matched: Option<usize> = None;
+    for (idx, sig) in fresh_signatures.iter().enumerate() {
+        if sig == target {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(idx);
+        }
+    }
+    matched
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CacheKey {
     pub pid: u32,
@@ -20,6 +103,9 @@ pub struct CacheKey {
 
 pub struct CachedSnapshot {
     pub elements: HashMap<usize, CachedElement>,
+    /// Structural signatures for all nodes captured in this snapshot so
+    /// dual-unique refetch checks uniqueness across the whole observed window.
+    all_signatures: Vec<ElementRefetchSignature>,
 }
 
 #[derive(Clone)]
@@ -28,6 +114,7 @@ pub struct CachedElement {
     pub element_key: u64,
     pub identity: Option<AtspiIdentity>,
     pub actions: Vec<String>,
+    pub signature: ElementRefetchSignature,
 }
 
 pub struct ElementCache {
@@ -52,6 +139,10 @@ impl ElementCache {
         nodes: &[AtspiNode],
         session: Option<&str>,
     ) -> u32 {
+        let all_signatures: Vec<ElementRefetchSignature> = nodes
+            .iter()
+            .map(ElementRefetchSignature::from_node)
+            .collect();
         let elements = nodes
             .iter()
             .filter_map(|node| {
@@ -62,11 +153,15 @@ impl ElementCache {
                         element_key: node.element_key,
                         identity: node.identity.clone(),
                         actions: node.actions.clone(),
+                        signature: ElementRefetchSignature::from_node(node),
                     },
                 ))
             })
             .collect();
-        let snapshot = Arc::new(CachedSnapshot { elements });
+        let snapshot = Arc::new(CachedSnapshot {
+            elements,
+            all_signatures,
+        });
         let id = cua_driver_core::element_token::global().register_snapshot_payload_for_session(
             pid as i32,
             xid as u32,
@@ -165,6 +260,52 @@ impl BoundElementCache {
         })
         .flatten()
     }
+
+    pub fn get_element_signature(
+        &self,
+        pid: u32,
+        xid: u64,
+        idx: usize,
+    ) -> Option<ElementRefetchSignature> {
+        self.with_snapshot(&CacheKey { pid, xid }, |snapshot| {
+            snapshot
+                .elements
+                .get(&idx)
+                .map(|element| element.signature.clone())
+        })
+        .flatten()
+    }
+
+    /// Return the element's refetch signature ONLY when it has a non-empty
+    /// identifying anchor AND appears exactly once in the cached snapshot.
+    pub fn get_unique_refetch_signature(
+        &self,
+        pid: u32,
+        xid: u64,
+        idx: usize,
+    ) -> Option<ElementRefetchSignature> {
+        self.with_snapshot(&CacheKey { pid, xid }, |snapshot| {
+            let sig = &snapshot.elements.get(&idx)?.signature;
+            if !sig.has_identifying_anchor() {
+                return None;
+            }
+            let count = snapshot
+                .all_signatures
+                .iter()
+                .filter(|candidate| *candidate == sig)
+                .count();
+            (count == 1).then(|| sig.clone())
+        })
+        .flatten()
+    }
+
+    /// Build a bounded stale-refetch context for `(pid, xid, idx)`.
+    pub fn refetch_context(&self, pid: u32, xid: u64, idx: usize) -> super::native::RefetchContext {
+        super::native::RefetchContext {
+            xid,
+            unique_signature: self.get_unique_refetch_signature(pid, xid, idx),
+        }
+    }
 }
 
 impl Default for ElementCache {
@@ -187,16 +328,8 @@ mod tests {
             }),
             actions: vec![format!("action-{index}")],
             role: "button".into(),
-            name: None,
-            value: None,
-            checked: None,
             enabled: Some(true),
-            selected: None,
-            focused: None,
-            description: None,
-            depth: 0,
-            parent_element_index: None,
-            in_web_content: false,
+            ..Default::default()
         }
     }
 
@@ -301,5 +434,53 @@ mod tests {
         cua_driver_core::element_token::global().clear_pid(721_512);
         drop(bound);
         assert!(!cache.has_snapshot(721_512, 7));
+    }
+
+    #[test]
+    fn dual_unique_refetch_signature_requires_anchor_and_uniqueness() {
+        let sig_save = ElementRefetchSignature::from_parts("push button", "Save", Some("btn-save"), None);
+        let sig_dup = ElementRefetchSignature::from_parts("push button", "Delete", None, None);
+        let sig_anon = ElementRefetchSignature::from_parts("push button", "", None, None);
+
+        assert!(sig_save.has_identifying_anchor());
+        assert!(!sig_anon.has_identifying_anchor());
+
+        let old = vec![sig_save.clone(), sig_dup.clone(), sig_dup.clone(), sig_anon.clone()];
+        let fresh = vec![sig_dup.clone(), sig_save.clone()];
+        assert_eq!(select_unique_refetch_index(&old, 0, &fresh), Some(1));
+        // Duplicate in old snapshot fails closed.
+        assert_eq!(select_unique_refetch_index(&old, 1, &fresh), None);
+        // Anonymous element fails closed.
+        assert_eq!(select_unique_refetch_index(&old, 3, &fresh), None);
+        // Duplicate in fresh snapshot fails closed.
+        let fresh_ambiguous = vec![sig_save.clone(), sig_save.clone()];
+        assert_eq!(select_unique_refetch_index(&old, 0, &fresh_ambiguous), None);
+    }
+
+    #[test]
+    fn bound_cache_exposes_unique_refetch_signature_only_when_unambiguous() {
+        let cache = ElementCache::new();
+        let pid = 721_519;
+        let mut unique_btn = node(0);
+        unique_btn.name = Some("Submit".into());
+        unique_btn.accessible_id = Some("submit-btn".into());
+        let mut dup_a = node(1);
+        dup_a.name = Some("Remove".into());
+        let mut dup_b = node(2);
+        dup_b.name = Some("Remove".into());
+        let anon = node(3);
+
+        let snap_id = cache.update(pid, 42, &[unique_btn, dup_a, dup_b, anon]);
+        let bound = bind(pid as i32, snap_id, 0);
+
+        let sig = bound.get_unique_refetch_signature(pid, 42, 0).unwrap();
+        assert_eq!(sig.role, "button");
+        assert_eq!(sig.name, "Submit");
+        assert_eq!(sig.accessible_id.as_deref(), Some("submit-btn"));
+        assert!(bound.get_unique_refetch_signature(pid, 42, 1).is_none());
+        assert!(bound.get_unique_refetch_signature(pid, 42, 2).is_none());
+        assert!(bound.get_unique_refetch_signature(pid, 42, 3).is_none());
+
+        cua_driver_core::element_token::global().clear_pid(pid as i32);
     }
 }

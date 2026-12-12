@@ -5,7 +5,8 @@
 //! 2. Persistent plain `XGetImage` via x11rb — still in-process
 //! 3. `import -window <xid> png:-` (ImageMagick compatibility fallback)
 //!
-//! Main-display capture uses ImageMagick then root `XGetImage`.
+//! Main-display capture uses the same ordered cascade on the root window:
+//! persistent MIT-SHM → persistent `XGetImage` → ImageMagick `import`.
 //!
 //! x11rb MIT-SHM API (pinned 0.13.2):
 //! - https://docs.rs/x11rb/0.13.2/x11rb/protocol/shm/trait.ConnectionExt.html
@@ -428,7 +429,6 @@ struct XShmSession {
     display: String,
     conn: x11rb::rust_connection::RustConnection,
     pixels: PixelCatalog,
-    #[allow(dead_code)]
     screen_num: usize,
     buffer: Option<ShmBuffer>,
 }
@@ -520,7 +520,25 @@ fn map_created_segment_with_cleanup<T>(
     }
 }
 
+#[derive(Clone, Copy)]
+enum CaptureTarget {
+    Window(u64),
+    Root,
+}
+
 impl XShmSession {
+    fn root_window(&self) -> u64 {
+        u64::from(self.conn.setup().roots[self.screen_num].root)
+    }
+
+    fn capture_raw_target(&mut self, target: CaptureTarget) -> Result<RawFrame> {
+        let xid = match target {
+            CaptureTarget::Window(xid) => xid,
+            CaptureTarget::Root => self.root_window(),
+        };
+        self.capture_raw(xid)
+    }
+
     fn connect(display: String) -> Result<Self> {
         use x11rb::protocol::shm::ConnectionExt as _;
 
@@ -734,16 +752,33 @@ fn xshm_state() -> &'static Mutex<XShmState> {
 }
 
 fn capture_via_xshm(xid: u64) -> Result<Vec<u8>> {
+    capture_target_via_xshm(CaptureTarget::Window(xid))
+}
+
+fn capture_display_via_xshm() -> Result<Vec<u8>> {
+    capture_target_via_xshm(CaptureTarget::Root)
+}
+
+fn capture_target_via_xshm(target: CaptureTarget) -> Result<Vec<u8>> {
     let display = current_display();
     let mut guard = lock_mutex(xshm_state());
-    let frame = capture_raw_via_xshm_state(&mut guard, &display, xid)?;
+    let frame = capture_raw_target_via_xshm_state(&mut guard, &display, target)?;
 
     // Release the session mutex before pixel conversion and PNG encode.
     drop(guard);
     packed_zpixmap_to_png(&frame.data, frame.w, frame.h, frame.decoder)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn capture_raw_via_xshm_state(guard: &mut XShmState, display: &str, xid: u64) -> Result<RawFrame> {
+    capture_raw_target_via_xshm_state(guard, display, CaptureTarget::Window(xid))
+}
+
+fn capture_raw_target_via_xshm_state(
+    guard: &mut XShmState,
+    display: &str,
+    target: CaptureTarget,
+) -> Result<RawFrame> {
     // Init backoff for this DISPLAY — no per-frame reprobe while active.
     // Expired same-DISPLAY / different-DISPLAY Unsupported → Uninit (probeable).
     if let Err(reason) = guard.consume_init_backoff(display, Instant::now()) {
@@ -770,7 +805,7 @@ fn capture_raw_via_xshm_state(guard: &mut XShmState, display: &str, xid: u64) ->
             XShmState::Ready(session) => session,
             _ => bail!("internal: XShm state not Ready after ensure"),
         };
-        session.capture_raw(xid)
+        session.capture_raw_target(target)
     };
 
     match first {
@@ -787,7 +822,7 @@ fn capture_raw_via_xshm_state(guard: &mut XShmState, display: &str, xid: u64) ->
                             return Err(anyhow!("internal: XShm not Ready after reconnect"));
                         }
                     };
-                    session.capture_raw(xid)
+                    session.capture_raw_target(target)
                 }
                 Err(e) => Err(e),
             };
@@ -831,6 +866,7 @@ struct XGetImageSession {
     display: String,
     conn: x11rb::rust_connection::RustConnection,
     pixels: PixelCatalog,
+    screen_num: usize,
 }
 
 fn xgetimage_state() -> &'static Mutex<Option<XGetImageSession>> {
@@ -839,6 +875,14 @@ fn xgetimage_state() -> &'static Mutex<Option<XGetImageSession>> {
 }
 
 fn capture_via_persistent_xgetimage(xid: u64) -> Result<Vec<u8>> {
+    capture_target_via_persistent_xgetimage(CaptureTarget::Window(xid))
+}
+
+fn capture_display_via_persistent_xgetimage() -> Result<Vec<u8>> {
+    capture_target_via_persistent_xgetimage(CaptureTarget::Root)
+}
+
+fn capture_target_via_persistent_xgetimage(target: CaptureTarget) -> Result<Vec<u8>> {
     let display = current_display();
     let mut guard = lock_mutex(xgetimage_state());
 
@@ -846,7 +890,7 @@ fn capture_via_persistent_xgetimage(xid: u64) -> Result<Vec<u8>> {
         .map_err(|e| anyhow!("XGetImage connect: {e:#}"))?;
 
     let first = match guard.as_mut() {
-        Some(session) => session.capture_raw(xid),
+        Some(session) => session.capture_raw_target(target),
         None => Err(anyhow!("internal: XGetImage session missing after ensure")),
     };
 
@@ -858,7 +902,7 @@ fn capture_via_persistent_xgetimage(xid: u64) -> Result<Vec<u8>> {
             ensure_xgetimage_ready(&mut guard, &display)
                 .map_err(|e| anyhow!("XGetImage reconnect after error ({first_err:#}): {e:#}"))?;
             match guard.as_mut() {
-                Some(session) => session.capture_raw(xid).map_err(|e| {
+                Some(session) => session.capture_raw_target(target).map_err(|e| {
                     anyhow!("XGetImage failed after reconnect (first: {first_err:#}): {e:#}")
                 })?,
                 None => {
@@ -884,14 +928,27 @@ fn ensure_xgetimage_ready(guard: &mut Option<XGetImageSession>, display: &str) -
 }
 
 impl XGetImageSession {
+    fn root_window(&self) -> u64 {
+        u64::from(self.conn.setup().roots[self.screen_num].root)
+    }
+
+    fn capture_raw_target(&mut self, target: CaptureTarget) -> Result<RawFrame> {
+        let xid = match target {
+            CaptureTarget::Window(xid) => xid,
+            CaptureTarget::Root => self.root_window(),
+        };
+        self.capture_raw(xid)
+    }
+
     fn connect(display: String) -> Result<Self> {
-        let (conn, _screen) = x11rb::rust_connection::RustConnection::connect(Some(&display))
+        let (conn, screen_num) = x11rb::rust_connection::RustConnection::connect(Some(&display))
             .map_err(|e| anyhow!("{e}"))?;
         let pixels = PixelCatalog::from_setup(conn.setup());
         Ok(Self {
             display,
             conn,
             pixels,
+            screen_num,
         })
     }
 
@@ -967,47 +1024,43 @@ pub fn screenshot_display_bytes() -> Result<Vec<u8>> {
     screenshot_display_bytes_x11()
 }
 
-pub(crate) fn screenshot_display_bytes_x11() -> Result<Vec<u8>> {
-    // Try `import -window root png:-` (ImageMagick).
-    if let Ok(bytes) = capture_import_target("root") {
-        return Ok(bytes);
-    }
-    // Fallback: x11rb XGetImage on the root window.
-    use x11rb::connection::Connection;
-    use x11rb::protocol::xproto::*;
-    use x11rb::rust_connection::RustConnection;
-    let (conn, screen_num) = RustConnection::connect(None)
-        .map_err(|e| anyhow::anyhow!("{e}{}", crate::no_display_hint()))?;
-    let root = conn.setup().roots[screen_num].root;
-    // Get root geometry.
-    let geom = conn.get_geometry(root)?.reply()?;
-    let w = geom.width as u32;
-    let h = geom.height as u32;
-    // WSLg / headless XWayland quirk: the X server connects but the root
-    // window reports a 0-px geometry until a real output is attached.
-    // `get_image` with w/h == 0 yields an empty buffer that later decodes
-    // to null/zero dimensions downstream. Fail with an actionable, typed
-    // error instead of emitting a 0-px image. See issue #2005.
-    if w == 0 || h == 0 {
-        anyhow::bail!(
-            "X11 root window reports a 0x0 geometry — no usable display to capture.{}",
-            crate::no_display_hint()
-        );
-    }
-    let img = conn
-        .get_image(ImageFormat::Z_PIXMAP, root, 0, 0, w as u16, h as u16, !0u32)?
-        .reply()?;
-    let bytes = img.data;
-    let bpp = match img.depth {
-        32 | 24 => 4usize,
-        _ => anyhow::bail!("Unsupported depth"),
+/// Ordered root-display capture cascade: persistent MIT-SHM → persistent
+/// `XGetImage` → ImageMagick `import -window root` as last-resort fallback.
+fn capture_display_with_backends(
+    xshm: impl FnOnce() -> Result<Vec<u8>>,
+    xgetimage: impl FnOnce() -> Result<Vec<u8>>,
+    imagemagick: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    let xshm_err = match xshm() {
+        Ok(bytes) if !bytes.is_empty() => return Ok(bytes),
+        Ok(_) => "XShm returned empty image".to_string(),
+        Err(e) => format!("{e:#}"),
     };
-    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-    for chunk in bytes.chunks_exact(bpp) {
-        let (b, g, r) = (chunk[0], chunk[1], chunk[2]);
-        rgba.extend_from_slice(&[r, g, b, 255]);
-    }
-    cua_driver_core::image_utils::encode_rgba_to_png(&rgba, w, h)
+
+    let xgetimage_err = match xgetimage() {
+        Ok(bytes) if !bytes.is_empty() => return Ok(bytes),
+        Ok(_) => "XGetImage returned empty image".to_string(),
+        Err(e) => format!("{e:#}"),
+    };
+
+    let imagemagick_err = match imagemagick() {
+        Ok(bytes) if !bytes.is_empty() => return Ok(bytes),
+        Ok(_) => "ImageMagick returned empty image".to_string(),
+        Err(e) => format!("{e:#}"),
+    };
+
+    Err(anyhow!(
+        "all Linux display capture backends failed{}\n- XShm: {xshm_err}\n- XGetImage: {xgetimage_err}\n- ImageMagick: {imagemagick_err}",
+        crate::no_display_hint()
+    ))
+}
+
+pub(crate) fn screenshot_display_bytes_x11() -> Result<Vec<u8>> {
+    capture_display_with_backends(
+        capture_display_via_xshm,
+        capture_display_via_persistent_xgetimage,
+        || capture_import_target("root"),
+    )
 }
 
 /// Capture the primary display, returning (base64_png, width, height).
@@ -1364,6 +1417,57 @@ mod tests {
         )
         .expect("fallback succeeds");
         assert_eq!(result, png);
+    }
+
+    #[test]
+    fn display_capture_prefers_xshm_then_xgetimage_then_imagemagick() {
+        let png = vec![0x89, b'P', b'N', b'G'];
+        let xget_called = Rc::new(Cell::new(false));
+        let import_called = Rc::new(Cell::new(false));
+        let xget_c = Rc::clone(&xget_called);
+        let import_c = Rc::clone(&import_called);
+        let out = capture_display_with_backends(
+            || Ok(png.clone()),
+            move || {
+                xget_c.set(true);
+                Err(anyhow!("should not run"))
+            },
+            move || {
+                import_c.set(true);
+                Err(anyhow!("should not run"))
+            },
+        )
+        .expect("xshm display capture");
+        assert_eq!(out, png);
+        assert!(!xget_called.get());
+        assert!(!import_called.get());
+
+        // When XShm fails, persistent XGetImage wins before ImageMagick.
+        let import_called2 = Rc::new(Cell::new(false));
+        let import_c2 = Rc::clone(&import_called2);
+        let out2 = capture_display_with_backends(
+            || Err(anyhow!("shm unavailable")),
+            || Ok(png.clone()),
+            move || {
+                import_c2.set(true);
+                Err(anyhow!("should not run"))
+            },
+        )
+        .expect("xgetimage display capture");
+        assert_eq!(out2, png);
+        assert!(!import_called2.get());
+
+        // When all three fail, all backend errors are preserved.
+        let err = capture_display_with_backends(
+            || Err(anyhow!("shm fail")),
+            || Err(anyhow!("xget fail")),
+            || Err(anyhow!("import fail")),
+        )
+        .expect_err("all display backends failed");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("shm fail"));
+        assert!(msg.contains("xget fail"));
+        assert!(msg.contains("import fail"));
     }
 
     struct LiveFixture {

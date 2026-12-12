@@ -644,6 +644,7 @@ mod tests {
             parent_element_index: None,
             in_web_content: false,
             identity: None,
+            ..Default::default()
         }
     }
 

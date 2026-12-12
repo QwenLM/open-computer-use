@@ -347,8 +347,8 @@ impl Tool for ListAppsTool {
                 "List Linux apps — both currently running and installed-but-not-running — \
                 with per-app state flags:\n\n\
                 - running: does a live process own a top-level window? (pid is 0 when false)\n\
-                - active: reserved (Linux X11 focus model differs from frontmost-app); \
-                always false.\n\
+                - active: is this app's window the active X11 window (`_NET_ACTIVE_WINDOW`)? \
+                (implies running)\n\
                 - kind: `\"desktop\"` for XDG `.desktop` launcher entries.\n\
                 - launch_path: the launcher command from `Exec=` (field codes stripped). \
                 Pass to `launch_app(launch_path=...)`.\n\
@@ -380,9 +380,22 @@ impl Tool for ListAppsTool {
         let running_only = args.bool_or("running_only", false);
         let apps = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<Value>> {
             let windows = discovery_windows(None)?;
+            let active_pid = crate::x11::active_window_xid().and_then(|active_xid| {
+                let active_xid = u64::from(active_xid);
+                windows
+                    .iter()
+                    .find(|window| window.xid == active_xid)
+                    .and_then(|window| window.pid)
+            });
             let procs = crate::proc_fs::list_processes();
             let installed = crate::installed_apps::list_installed_apps();
-            Ok(app_records(&procs, &installed, &windows, running_only))
+            Ok(app_records_with_active(
+                &procs,
+                &installed,
+                &windows,
+                running_only,
+                active_pid,
+            ))
         })
         .await;
         let apps = match apps {
@@ -420,39 +433,67 @@ impl Tool for ListAppsTool {
     }
 }
 
+#[cfg(test)]
 fn app_records(
     procs: &[crate::proc_fs::ProcessInfo],
     installed: &[crate::installed_apps::InstalledApp],
     windows: &[crate::x11::WindowInfo],
     running_only: bool,
 ) -> Vec<Value> {
+    app_records_with_active(procs, installed, windows, running_only, None)
+}
+
+fn app_records_with_active(
+    procs: &[crate::proc_fs::ProcessInfo],
+    installed: &[crate::installed_apps::InstalledApp],
+    windows: &[crate::x11::WindowInfo],
+    running_only: bool,
+    active_pid: Option<u32>,
+) -> Vec<Value> {
     // Match running processes to installed apps by executable
     // basename (Exec=firefox %u → "firefox"; cmdline /usr/bin/firefox
-    // → "firefox"). Many distros register multiple .desktop entries
-    // sharing the same basename (e.g. several `firefox` profiles, a
-    // `code` and a `code-insiders` both shelling `code`), so the
-    // bucket is `Vec<usize>` — we pick a winner per running process
-    // via `disambiguate_installed_match` instead of overwriting.
+    // → "firefox"), with case-insensitive `StartupWMClass` fallback against
+    // X11 `WM_CLASS` (`window.app_name`) for wrapper/real-binary pairs like
+    // `soffice.bin`/`libreoffice` and `chrome`/`google-chrome-stable`.
     let mut by_exe: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    let mut by_wm_class: std::collections::HashMap<String, Vec<usize>> =
         std::collections::HashMap::new();
     for (i, app) in installed.iter().enumerate() {
         let basename = exec_basename(&app.launch_path);
         if !basename.is_empty() {
             by_exe.entry(basename).or_default().push(i);
         }
+        if let Some(wm_class) = app
+            .startup_wm_class
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        {
+            by_wm_class.entry(wm_class).or_default().push(i);
+        }
     }
 
     let mut consumed: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    let mut out = Vec::new();
+    let mut out: Vec<Value> = Vec::new();
+    // Fold multi-PID apps (Chromium/Electron/multi-window helpers) onto their
+    // primary PID ranked by:
+    //   (is_active, has_titled_visible_window, is_visible_unminimized, max_window_area)
+    // so running apps never emit duplicate `running: true` entries.
+    let mut best_by_app_key: std::collections::HashMap<
+        (Option<usize>, String),
+        (usize, (bool, bool, bool, i64)),
+    > = std::collections::HashMap::new();
+
     for p in procs {
-        let app_windows: Vec<_> = windows
+        let pid_windows: Vec<&crate::x11::WindowInfo> = windows
             .iter()
             .filter(|window| window.pid == Some(p.pid))
-            .map(window_record_json)
             .collect();
-        if app_windows.is_empty() {
+        if pid_windows.is_empty() {
             continue;
         }
+        let app_windows: Vec<_> = pid_windows.iter().map(|w| window_record_json(w)).collect();
         let key_source = if !p.cmdline.is_empty() {
             &p.cmdline
         } else {
@@ -463,7 +504,23 @@ fn app_records(
             continue;
         }
         let candidates = by_exe.get(&basename).map(|v| v.as_slice()).unwrap_or(&[]);
-        let merged = disambiguate_installed_match(candidates, installed, key_source);
+        let mut merged = disambiguate_installed_match(candidates, installed, key_source);
+        if merged.is_none() {
+            for w in &pid_windows {
+                let wm_key = w.app_name.trim().to_ascii_lowercase();
+                if wm_key.is_empty() {
+                    continue;
+                }
+                if let Some(wm_candidates) = by_wm_class.get(&wm_key) {
+                    if let Some(idx) =
+                        disambiguate_installed_match(wm_candidates, installed, key_source)
+                    {
+                        merged = Some(idx);
+                        break;
+                    }
+                }
+            }
+        }
         if let Some(idx) = merged {
             consumed.insert(idx);
         }
@@ -490,17 +547,42 @@ fn app_records(
                 None,
             ),
         };
-        out.push(json!({
+        let is_active = active_pid == Some(p.pid);
+        let mut rank = (is_active, false, false, 0i64);
+        for w in &pid_windows {
+            let has_title = !w.title.trim().is_empty();
+            let visible_unmin = !w.minimized && w.is_on_screen;
+            let area = i64::from(w.width) * i64::from(w.height);
+            let candidate = (is_active, has_title && visible_unmin, visible_unmin, area);
+            if candidate > rank {
+                rank = candidate;
+            }
+        }
+        let entry = json!({
             "pid":         p.pid,
             "bundle_id":   bundle_id,
             "name":        name,
             "running":     true,
-            "active":      false,
+            "active":      is_active,
             "kind":        kind,
             "launch_path": launch_path,
             "last_used":   last_used,
             "windows":     app_windows,
-        }));
+        });
+        let dedup_key = match merged {
+            Some(idx) => (Some(idx), String::new()),
+            None => (None, basename),
+        };
+        if let Some((existing_idx, existing_rank)) = best_by_app_key.get_mut(&dedup_key) {
+            if rank > *existing_rank {
+                out[*existing_idx] = entry;
+                *existing_rank = rank;
+            }
+        } else {
+            let out_idx = out.len();
+            out.push(entry);
+            best_by_app_key.insert(dedup_key, (out_idx, rank));
+        }
     }
     for (i, app) in installed.iter().enumerate() {
         if running_only || consumed.contains(&i) {
@@ -691,6 +773,7 @@ fn window_record_json(w: &crate::x11::WindowInfo) -> Value {
         // Canonical cross-platform geometry (macOS/Windows parity).
         "bounds": { "x": w.x, "y": w.y, "width": w.width, "height": w.height },
         "is_on_screen": w.is_on_screen,
+        "minimized": w.minimized,
         "z_index": w.z_index,
         // Legacy alias: flat fields kept inline for pre-existing callers.
         "x": w.x, "y": w.y,
@@ -710,6 +793,7 @@ mod list_windows_tests {
             app_name: "example-app".to_owned(),
             title: "Example".to_owned(),
             is_on_screen: true,
+            minimized: false,
             z_index: Some(3),
             x: 10,
             y: 20,
@@ -736,6 +820,7 @@ mod list_windows_tests {
         // Cross-platform companions.
         assert_eq!(rec["app_name"], json!("example-app"));
         assert_eq!(rec["is_on_screen"], json!(true));
+        assert_eq!(rec["minimized"], json!(false));
         assert_eq!(rec["z_index"], json!(3));
         assert_eq!(rec["window_id"], json!(42));
         assert_eq!(rec["title"], json!("Example"));
@@ -749,6 +834,7 @@ mod list_windows_tests {
             app_name: "example-app".to_owned(),
             title: "Example".to_owned(),
             is_on_screen: true,
+            minimized: false,
             z_index: None,
             x: 0,
             y: 0,
@@ -971,29 +1057,23 @@ impl Tool for GetWindowStateTool {
         let revision_request_for_capture = observation_revision_request.clone();
         let query_for_walk = query.clone();
         let include_accessibility = args["include_accessibility"] != false;
-        let walk_timeout =
-            std::time::Duration::from_millis(if !state.element_cache.has_snapshot(pid, xid) {
-                2000
-            } else {
-                1000
-            });
+        let readiness_deadline = cua_driver_core::tool::current_ax_readiness_deadline();
 
         let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let capture = || -> anyhow::Result<_> {
                 let tree_result = if include_accessibility {
-                    let mut tree = crate::atspi::walk_tree_bounded_with_timeout(
+                    let tree = crate::atspi::walk_tree_with_options(
                         pid,
                         xid,
                         query_for_walk.as_deref(),
-                        max_elements,
-                        max_depth,
-                        walk_timeout,
+                        crate::atspi::WalkOptions {
+                            max_elements,
+                            max_depth,
+                            timeout: crate::atspi::OBSERVATION_WALK_BUDGET,
+                            readiness_deadline,
+                            app_context: revision_request_for_capture.is_some(),
+                        },
                     );
-                    // Compact model observations only. Internal browser setup/consent
-                    // matching needs the original label boundaries from the native tree.
-                    if revision_request_for_capture.is_some() {
-                        tree.nodes = crate::atspi::projection::compact(tree.nodes);
-                    }
                     Some(tree)
                 } else {
                     None
@@ -1433,11 +1513,21 @@ fn contains_remote_debugging_flag(value: &str) -> bool {
 /// `Exec=` value with field codes stripped) in the background and return the
 /// child pid.
 fn spawn_launch_command(cmd: &str, additional_arguments: &[String]) -> std::io::Result<u32> {
-    let mut parts = cmd.split_whitespace();
-    let prog = parts.next().unwrap_or(cmd);
-    let mut rest: Vec<String> = parts.map(str::to_owned).collect();
+    let mut parts = crate::installed_apps::parse_xdg_exec_command(cmd).into_iter();
+    let prog = parts.next().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty launch command")
+    })?;
+    let mut rest: Vec<String> = parts.collect();
     rest.extend(additional_arguments.iter().cloned());
-    let mut launch = std::process::Command::new(prog);
+    let effective_prog = if prog == "env" {
+        rest.iter()
+            .find(|arg| !arg.starts_with('-') && !arg.contains('='))
+            .map(String::as_str)
+            .unwrap_or(prog.as_str())
+    } else {
+        prog.as_str()
+    };
+    let mut launch = std::process::Command::new(&prog);
     launch
         .args(&rest)
         // Enable accessibility for this child without toggling GNOME's global
@@ -1445,7 +1535,7 @@ fn spawn_launch_command(cmd: &str, additional_arguments: &[String]) -> std::io::
         // toolkits ignore these when they do not need them.
         .env("ACCESSIBILITY_ENABLED", "1")
         .env("NO_AT_BRIDGE", "0");
-    if chromium_family_program(prog)
+    if chromium_family_program(effective_prog)
         && !rest
             .iter()
             .any(|arg| arg == "--force-renderer-accessibility")
@@ -1456,6 +1546,62 @@ fn spawn_launch_command(cmd: &str, additional_arguments: &[String]) -> std::io::
     let pid = child.id();
     reap_in_background(child);
     Ok(pid)
+}
+
+fn push_launch_hint(hints: &mut Vec<String>, candidate: &str) {
+    let normalized = candidate.trim().to_ascii_lowercase();
+    if !normalized.is_empty() && !hints.contains(&normalized) {
+        hints.push(normalized);
+    }
+}
+
+fn match_launched_windows(
+    child_pid: u32,
+    hints: &[String],
+    all_windows: &[crate::x11::WindowInfo],
+) -> Option<(u32, Vec<crate::x11::WindowInfo>)> {
+    let by_pid: Vec<crate::x11::WindowInfo> = all_windows
+        .iter()
+        .filter(|w| w.pid == Some(child_pid))
+        .cloned()
+        .collect();
+    if !by_pid.is_empty() {
+        return Some((child_pid, by_pid));
+    }
+    if hints.is_empty() {
+        return None;
+    }
+    let matched: Vec<&crate::x11::WindowInfo> = all_windows
+        .iter()
+        .filter(|w| {
+            let wm = w.app_name.trim().to_ascii_lowercase();
+            if wm.is_empty() {
+                return false;
+            }
+            hints.iter().any(|hint| {
+                wm == *hint
+                    || (hint.len() >= 3 && wm.contains(hint.as_str()))
+                    || (wm.len() >= 3 && hint.contains(wm.as_str()))
+            })
+        })
+        .collect();
+    let best_pid = matched
+        .iter()
+        .filter_map(|w| {
+            let pid = w.pid?;
+            let visible = !w.minimized && w.is_on_screen;
+            let has_title = !w.title.trim().is_empty();
+            let area = i64::from(w.width) * i64::from(w.height);
+            Some((pid, (has_title && visible, visible, area)))
+        })
+        .max_by_key(|(_, rank)| *rank)
+        .map(|(pid, _)| pid)?;
+    let resolved_windows = all_windows
+        .iter()
+        .filter(|w| w.pid == Some(best_pid))
+        .cloned()
+        .collect();
+    Some((best_pid, resolved_windows))
 }
 
 /// Collect a launched child's exit status in the background.
@@ -1552,6 +1698,7 @@ mod launch_app_tests {
             name: name.to_owned(),
             bundle_id: bundle_id.to_owned(),
             launch_path: launch_path.to_owned(),
+            startup_wm_class: None,
             last_used: None,
         }
     }
@@ -1669,13 +1816,13 @@ impl Tool for LaunchAppTool {
             description: "Launch a Linux app in the background. Provide launch_path (preferred — \
                 round-trip the value from list_apps), name (tried as a direct command, then \
                 matched against installed .desktop applications, then handed to xdg-open if it \
-                is a URL or existing file path), bundle_id (ignored on Linux), or urls (list of \
-                URLs to open). Resolution precedence: launch_path > name > bundle_id. Errors \
-                when the name resolves to nothing launchable.".into(),
+                is a URL or existing file path), bundle_id (XDG desktop file id from list_apps), \
+                or urls (list of URLs to open). Resolution precedence: launch_path > bundle_id > \
+                name. Errors when the target resolves to nothing launchable.".into(),
             input_schema: json!({"type":"object","properties":{
-                "launch_path":{"type":"string","description":"Round-trip the `launch_path` returned by `list_apps` — the Exec= command from the .desktop file with XDG field codes already stripped. Highest precedence on Linux; spawned directly via the system shell."},
+                "launch_path":{"type":"string","description":"Round-trip the `launch_path` returned by `list_apps` — the Exec= command from the .desktop file with XDG field codes already stripped. Highest precedence on Linux."},
                 "name":{"type":"string","description":"App name or command to launch. Tried as a direct command first, then matched against installed .desktop applications (exact display name, desktop-file id, or Exec basename; else an unambiguous display-name substring)."},
-                "bundle_id":{"type":"string","description":"Ignored on Linux (macOS/Windows concept)."},
+                "bundle_id":{"type":"string","description":"XDG desktop file id returned by `list_apps` (e.g. `org.gnome.Calculator`)."},
                 "urls":{"type":"array","items":{"type":"string"},"description":"URLs to open via xdg-open."},
                 "additional_arguments":{"type":"array","items":{"type":"string"},"description":"Extra command-line arguments passed to the launched process."}
             },"additionalProperties":false}),
@@ -1687,6 +1834,7 @@ impl Tool for LaunchAppTool {
         use cua_driver_core::tool_args::ArgsExt;
         let launch_path_opt = args.opt_str("launch_path");
         let name_opt = args.opt_str("name");
+        let bundle_id_opt = args.opt_str("bundle_id");
         let urls: Vec<String> = args.str_array("urls");
         let additional_arguments: Vec<String> = args.str_array("additional_arguments");
         if args.get("cdp_debugging_port").is_some() {
@@ -1698,6 +1846,7 @@ impl Tool for LaunchAppTool {
             .as_deref()
             .into_iter()
             .chain(name_opt.as_deref())
+            .chain(bundle_id_opt.as_deref())
             .chain(additional_arguments.iter().map(String::as_str))
             .any(contains_remote_debugging_flag)
         {
@@ -1706,12 +1855,18 @@ impl Tool for LaunchAppTool {
             );
         }
 
-        if launch_path_opt.is_none() && name_opt.is_none() && urls.is_empty() {
-            return ToolResult::error("Provide at least one of: launch_path, name, or urls.");
+        if launch_path_opt.is_none()
+            && name_opt.is_none()
+            && bundle_id_opt.is_none()
+            && urls.is_empty()
+        {
+            return ToolResult::error(
+                "Provide at least one of: launch_path, bundle_id, name, or urls.",
+            );
         }
 
         let result = tokio::task::spawn_blocking(
-            move || -> anyhow::Result<(String, Option<u32>, String)> {
+            move || -> anyhow::Result<(String, Option<u32>, String, Option<String>, Vec<String>)> {
                 // Open URLs via xdg-open.
                 if !urls.is_empty() {
                     let mut children = Vec::new();
@@ -1739,25 +1894,113 @@ impl Tool for LaunchAppTool {
                         format!("Opened {} URL(s) via xdg-open.", urls.len()),
                         None,
                         "xdg-open".to_owned(),
+                        None,
+                        Vec::new(),
                     ));
                 }
-                // launch_path > name. Both go through the same direct-exec path
-                // (so XDG `Exec=` commands round-trip), but launch_path is the
-                // canonical form preferred by list_apps callers.
-                let command = launch_path_opt.as_deref().or(name_opt.as_deref());
+
+                let mut hints = Vec::new();
+                if let Some(name) = name_opt.as_deref() {
+                    push_launch_hint(&mut hints, name);
+                }
+                if let Some(bundle_id) = bundle_id_opt.as_deref() {
+                    push_launch_hint(&mut hints, bundle_id);
+                }
+                if let Some(lp) = launch_path_opt.as_deref() {
+                    push_launch_hint(&mut hints, &exec_basename(lp));
+                }
+
+                // 1. launch_path direct spawn (highest precedence).
+                if let Some(lp) = launch_path_opt.as_deref() {
+                    if let Ok(pid) = spawn_launch_command(lp, &additional_arguments) {
+                        let installed = crate::installed_apps::list_installed_apps();
+                        let matched_app = bundle_id_opt
+                            .as_deref()
+                            .and_then(|bid| {
+                                installed
+                                    .iter()
+                                    .find(|a| a.bundle_id.eq_ignore_ascii_case(bid))
+                            })
+                            .or_else(|| installed.iter().find(|a| a.launch_path == lp));
+                        if let Some(app) = matched_app {
+                            if let Some(wm) = app.startup_wm_class.as_deref() {
+                                push_launch_hint(&mut hints, wm);
+                            }
+                            push_launch_hint(&mut hints, &app.name);
+                            push_launch_hint(&mut hints, &app.bundle_id);
+                        }
+                        let display_name = name_opt
+                            .clone()
+                            .or_else(|| matched_app.map(|a| a.name.clone()))
+                            .unwrap_or_else(|| lp.to_owned());
+                        let resolved_bundle = bundle_id_opt
+                            .clone()
+                            .or_else(|| matched_app.map(|a| a.bundle_id.clone()));
+                        return Ok((
+                            format!("✅ Launched {lp} (pid {pid}) in background."),
+                            Some(pid),
+                            display_name,
+                            resolved_bundle,
+                            hints,
+                        ));
+                    }
+                }
+
+                // 2. bundle_id lookup against installed XDG .desktop apps.
+                if let Some(bundle_id) = bundle_id_opt.as_deref() {
+                    let installed = crate::installed_apps::list_installed_apps();
+                    let found = installed
+                        .iter()
+                        .find(|a| a.bundle_id.eq_ignore_ascii_case(bundle_id))
+                        .or_else(|| match_installed_app(&installed, bundle_id));
+                    if let Some(app) = found {
+                        let pid = spawn_launch_command(&app.launch_path, &additional_arguments)
+                            .map_err(|e| {
+                                anyhow::anyhow!(
+                                    "bundle_id '{bundle_id}' matched installed app '{}' but its launcher `{}` failed to start: {e}",
+                                    app.name,
+                                    app.launch_path
+                                )
+                            })?;
+                        if let Some(wm) = app.startup_wm_class.as_deref() {
+                            push_launch_hint(&mut hints, wm);
+                        }
+                        push_launch_hint(&mut hints, &app.name);
+                        push_launch_hint(&mut hints, &app.bundle_id);
+                        push_launch_hint(&mut hints, &exec_basename(&app.launch_path));
+                        return Ok((
+                            format!(
+                                "✅ Launched {} (`{}`, pid {pid}) in background — resolved bundle_id '{bundle_id}'.",
+                                app.name, app.launch_path
+                            ),
+                            Some(pid),
+                            app.name.clone(),
+                            Some(app.bundle_id.clone()),
+                            hints,
+                        ));
+                    }
+                    if name_opt.is_none() && launch_path_opt.is_none() {
+                        anyhow::bail!(
+                            "bundle_id '{bundle_id}' matches no installed .desktop application. Call list_apps and round-trip its launch_path or bundle_id."
+                        );
+                    }
+                }
+
+                // 3. name (or unresolved launch_path) direct spawn → .desktop match → xdg-open.
+                let command = name_opt.as_deref().or(launch_path_opt.as_deref());
                 if let Some(cmd) = command {
+                    push_launch_hint(&mut hints, &exec_basename(cmd));
                     match spawn_launch_command(cmd, &additional_arguments) {
                         Ok(pid) => {
                             return Ok((
                                 format!("✅ Launched {cmd} (pid {pid}) in background."),
                                 Some(pid),
                                 cmd.to_owned(),
+                                bundle_id_opt,
+                                hints,
                             ));
                         }
                         Err(_) => {
-                            // Not an executable on PATH. Resolve the name against
-                            // installed XDG .desktop applications — the same
-                            // source list_apps reads — and run the match's Exec=.
                             let installed = crate::installed_apps::list_installed_apps();
                             if let Some(app) = match_installed_app(&installed, cmd) {
                                 let pid =
@@ -1770,6 +2013,12 @@ impl Tool for LaunchAppTool {
                                             app.launch_path
                                         )
                                     })?;
+                                if let Some(wm) = app.startup_wm_class.as_deref() {
+                                    push_launch_hint(&mut hints, wm);
+                                }
+                                push_launch_hint(&mut hints, &app.name);
+                                push_launch_hint(&mut hints, &app.bundle_id);
+                                push_launch_hint(&mut hints, &exec_basename(&app.launch_path));
                                 return Ok((
                                     format!(
                                         "✅ Launched {} (`{}`, pid {pid}) in background — \
@@ -1778,13 +2027,10 @@ impl Tool for LaunchAppTool {
                                     ),
                                     Some(pid),
                                     app.name.clone(),
+                                    Some(app.bundle_id.clone()),
+                                    hints,
                                 ));
                             }
-                            // xdg-open handles URLs and file paths, not app
-                            // names — only fall through for something it can
-                            // plausibly open, and surface its fast non-zero
-                            // exit instead of reporting a launch that never
-                            // happened.
                             if !cmd.contains("://") && !std::path::Path::new(cmd).exists() {
                                 anyhow::bail!(
                                     "'{cmd}' is not an executable on PATH and matches no \
@@ -1796,12 +2042,12 @@ impl Tool for LaunchAppTool {
                             if let Some(reason) = xdg_open_failure(child) {
                                 anyhow::bail!("could not open '{cmd}': {reason}");
                             }
-                            // xdg-open may spawn a helper and exit, so do not
-                            // claim its pid is the app pid.
                             return Ok((
                                 format!("Opened '{cmd}' via xdg-open."),
                                 None,
                                 cmd.to_owned(),
+                                None,
+                                Vec::new(),
                             ));
                         }
                     }
@@ -1812,24 +2058,35 @@ impl Tool for LaunchAppTool {
         .await;
 
         match result {
-            Ok(Ok((message, pid_opt, name))) => {
+            Ok(Ok((message, pid_opt, name, bundle_id, hints))) => {
                 if let Some(pid) = pid_opt {
-                    let windows = tokio::task::spawn_blocking(move || {
+                    let (resolved_pid, windows) = tokio::task::spawn_blocking(move || {
                         let deadline =
                             std::time::Instant::now() + std::time::Duration::from_secs(3);
                         loop {
-                            let windows = crate::x11::list_windows(Some(pid));
-                            if !windows.is_empty() || std::time::Instant::now() >= deadline {
-                                return windows.iter().map(window_record_json).collect::<Vec<_>>();
+                            let all_windows = crate::x11::list_windows(None);
+                            if let Some((matched_pid, matched_windows)) =
+                                match_launched_windows(pid, &hints, &all_windows)
+                            {
+                                return (
+                                    matched_pid,
+                                    matched_windows
+                                        .iter()
+                                        .map(window_record_json)
+                                        .collect::<Vec<_>>(),
+                                );
+                            }
+                            if std::time::Instant::now() >= deadline {
+                                return (pid, Vec::new());
                             }
                             std::thread::sleep(std::time::Duration::from_millis(100));
                         }
                     })
                     .await
-                    .unwrap_or_default();
+                    .unwrap_or((pid, Vec::new()));
                     ToolResult::text(message).with_structured(json!({
-                        "pid": pid,
-                        "bundle_id": Value::Null,
+                        "pid": resolved_pid,
+                        "bundle_id": bundle_id,
                         "name": name,
                         "running": true,
                         "active": false,
@@ -1838,7 +2095,7 @@ impl Tool for LaunchAppTool {
                 } else {
                     ToolResult::text(message).with_structured(json!({
                         "pid": Value::Null,
-                        "bundle_id": Value::Null,
+                        "bundle_id": bundle_id,
                         "name": name,
                         "running": Value::Null,
                         "active": false,
@@ -1865,11 +2122,115 @@ fn chromium_family_program(program: &str) -> bool {
 
 // ── shared helpers ────────────────────────────────────────────────────────────
 
-fn resolve_element_local_coords_exact(
+#[derive(Debug, Clone)]
+struct ElementNotVisible(String);
+
+impl std::fmt::Display for ElementNotVisible {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ElementNotVisible {}
+
+const WHEEL_REVEAL_MAX_ATTEMPTS: usize = 8;
+const WHEEL_REVEAL_TICKS: usize = 6;
+const WHEEL_REVEAL_SETTLE_MS: u64 = 80;
+
+/// Compute the directional wheel-scroll plan `(direction, screen_x, screen_y)`
+/// to bring an off-screen `element` rect into `window` bounds.
+///
+/// For vertical reveal, clamps `screen_x` to the element's horizontal column
+/// inside `window` so multi-pane layouts scroll the pane containing the target
+/// rather than an unrelated center pane.
+fn wheel_reveal_plan(
+    element: (i32, i32, u32, u32),
+    window: (i32, i32, u32, u32),
+) -> Option<(&'static str, i32, i32)> {
+    if window.2 == 0 || window.3 == 0 || (element.2 == 0 && element.3 == 0) {
+        return None;
+    }
+    let win_left = i64::from(window.0);
+    let win_top = i64::from(window.1);
+    let win_right = win_left + i64::from(window.2);
+    let win_bottom = win_top + i64::from(window.3);
+    let win_cx = win_left + i64::from(window.2) / 2;
+    let win_cy = win_top + i64::from(window.3) / 2;
+    let elem_cx = i64::from(element.0) + i64::from(element.2) / 2;
+    let elem_cy = i64::from(element.1) + i64::from(element.3) / 2;
+
+    let x_inset = (i64::from(window.2) / 8).min(24);
+    let y_inset = (i64::from(window.3) / 8).min(24);
+    let clamped_x = elem_cx.clamp(win_left + x_inset, (win_right - 1 - x_inset).max(win_left));
+    let clamped_y = elem_cy.clamp(win_top + y_inset, (win_bottom - 1 - y_inset).max(win_top));
+
+    if elem_cy >= win_bottom {
+        Some(("down", clamped_x as i32, win_cy as i32))
+    } else if elem_cy < win_top {
+        Some(("up", clamped_x as i32, win_cy as i32))
+    } else if elem_cx >= win_right {
+        Some(("right", win_cx as i32, clamped_y as i32))
+    } else if elem_cx < win_left {
+        Some(("left", win_cx as i32, clamped_y as i32))
+    } else {
+        None
+    }
+}
+
+fn try_wheel_reveal_element(
+    pid: u32,
+    idx: usize,
+    xid: u64,
+    id: &crate::atspi::AtspiIdentity,
+    initial_bounds: (i32, i32, u32, u32),
+    win_rect: (i32, i32, u32, u32),
+) -> Option<(f64, f64)> {
+    let mut cur = initial_bounds;
+    for _ in 0..WHEEL_REVEAL_MAX_ATTEMPTS {
+        let (dir, sx, sy) = wheel_reveal_plan(cur, win_rect)?;
+        if !crate::input::is_window_point_unoccluded(xid, sx, sy) {
+            return None;
+        }
+        if crate::input::send_scroll_xtest_desktop(sx, sy, dir, WHEEL_REVEAL_TICKS).is_err() {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(WHEEL_REVEAL_SETTLE_MS));
+        let fresh = crate::atspi::native::get_element_bounds_in_window(
+            pid,
+            idx,
+            xid,
+            Some(id.clone()),
+        )
+        .ok()?;
+        if let Ok(point) = visible_element_point(fresh, win_rect) {
+            return Some(point);
+        }
+        if fresh == cur {
+            // Container did not scroll at this anchor or reached its scroll limit.
+            return None;
+        }
+        cur = fresh;
+    }
+    None
+}
+
+fn resolve_element_local_coords_exact_with_refetch(
     pid: u32,
     idx: usize,
     xid_hint: Option<u64>,
     identity: Option<crate::atspi::AtspiIdentity>,
+    refetch: Option<&crate::atspi::RefetchContext>,
+) -> anyhow::Result<(u64, f64, f64)> {
+    resolve_element_local_coords_inner(pid, idx, xid_hint, identity, refetch, true)
+}
+
+fn resolve_element_local_coords_inner(
+    pid: u32,
+    idx: usize,
+    xid_hint: Option<u64>,
+    identity: Option<crate::atspi::AtspiIdentity>,
+    refetch: Option<&crate::atspi::RefetchContext>,
+    allow_scroll_reveal: bool,
 ) -> anyhow::Result<(u64, f64, f64)> {
     let xid = if let Some(x) = xid_hint {
         x
@@ -1880,7 +2241,35 @@ fn resolve_element_local_coords_exact(
             .map(|w| w.xid)
             .ok_or_else(|| anyhow::anyhow!("No windows for pid {pid}"))?
     };
-    let bounds = crate::atspi::native::get_element_bounds_in_window(pid, idx, xid, identity)?;
+    let mut active_identity = identity;
+    let bounds = match crate::atspi::native::get_element_bounds_in_window(
+        pid,
+        idx,
+        xid,
+        active_identity.clone(),
+    ) {
+        Ok(b) => b,
+        Err(err) if crate::atspi::is_stale_atspi_error(&err) => {
+            if let Some(sig) = refetch.and_then(|ctx| ctx.unique_signature.as_ref()) {
+                if let Ok(Some(fresh_id)) =
+                    crate::atspi::native::refetch_stale_element(pid, xid, sig)
+                {
+                    active_identity = Some(fresh_id.clone());
+                    crate::atspi::native::get_element_bounds_in_window(
+                        pid,
+                        idx,
+                        xid,
+                        Some(fresh_id),
+                    )?
+                } else {
+                    return Err(err);
+                }
+            } else {
+                return Err(err);
+            }
+        }
+        Err(err) => return Err(err),
+    };
 
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::ConnectionExt as _;
@@ -1894,15 +2283,82 @@ fn resolve_element_local_coords_exact(
         .translate_coordinates(xid as u32, root, 0, 0)?
         .reply()?;
     let geometry = conn.get_geometry(xid as u32)?.reply()?;
-    let (screen_cx, screen_cy) = visible_element_point(
-        bounds,
-        (
-            reply.dst_x.into(),
-            reply.dst_y.into(),
-            geometry.width.into(),
-            geometry.height.into(),
-        ),
-    )?;
+    let win_rect = (
+        i32::from(reply.dst_x),
+        i32::from(reply.dst_y),
+        u32::from(geometry.width),
+        u32::from(geometry.height),
+    );
+    let (screen_cx, screen_cy) = match visible_element_point(bounds, win_rect) {
+        Ok(point) => point,
+        Err(offscreen_err) => {
+            if allow_scroll_reveal {
+                if let Some(ref id) = active_identity {
+                    let window_title = crate::x11::window_info(xid).map(|w| w.title);
+                    let window_bounds = Some((
+                        win_rect.0,
+                        win_rect.1,
+                        win_rect.2 as i32,
+                        win_rect.3 as i32,
+                    ));
+                    let after_atspi = match crate::atspi::scroll_element_into_view(
+                        pid,
+                        window_title.as_deref(),
+                        window_bounds,
+                        id,
+                    ) {
+                        Ok(Some((rx, ry, rw, rh))) if rw > 0 && rh > 0 => {
+                            let b = (rx, ry, rw as u32, rh as u32);
+                            visible_element_point(b, win_rect).ok().or_else(|| {
+                                crate::atspi::native::get_element_bounds_in_window(
+                                    pid,
+                                    idx,
+                                    xid,
+                                    Some(id.clone()),
+                                )
+                                .ok()
+                                .and_then(|fresh| visible_element_point(fresh, win_rect).ok())
+                            })
+                        }
+                        Ok(_) => crate::atspi::native::get_element_bounds_in_window(
+                            pid,
+                            idx,
+                            xid,
+                            Some(id.clone()),
+                        )
+                        .ok()
+                        .and_then(|b| visible_element_point(b, win_rect).ok()),
+                        Err(scroll_err) if crate::atspi::is_stale_atspi_error(&scroll_err) => {
+                            return Err(scroll_err);
+                        }
+                        Err(_) => None,
+                    };
+                    if let Some(point) = after_atspi {
+                        point
+                    } else {
+                        let latest_bounds = crate::atspi::native::get_element_bounds_in_window(
+                            pid,
+                            idx,
+                            xid,
+                            Some(id.clone()),
+                        )
+                        .unwrap_or(bounds);
+                        if let Some(point) =
+                            try_wheel_reveal_element(pid, idx, xid, id, latest_bounds, win_rect)
+                        {
+                            point
+                        } else {
+                            return Err(offscreen_err);
+                        }
+                    }
+                } else {
+                    return Err(offscreen_err);
+                }
+            } else {
+                return Err(offscreen_err);
+            }
+        }
+    };
     let local_x = screen_cx - reply.dst_x as f64;
     let local_y = screen_cy - reply.dst_y as f64;
     Ok((xid, local_x, local_y))
@@ -1919,7 +2375,11 @@ fn visible_element_point(
     let bottom = (i64::from(element.1) + i64::from(element.3))
         .min(i64::from(window.1) + i64::from(window.3));
     if right <= left || bottom <= top {
-        anyhow::bail!("element has no visible area inside the target window");
+        return Err(ElementNotVisible(
+            "element has no visible area inside the target window; scroll the container into view and retry"
+                .to_owned(),
+        )
+        .into());
     }
     Ok((
         (left + (right - left) / 2) as f64,
@@ -1947,13 +2407,27 @@ fn element_pointer_stays_inside_the_requested_window() {
     );
 }
 
-fn element_screen_center_exact(
+fn element_screen_center_exact_with_refetch(
     pid: u32,
     idx: usize,
     xid_hint: Option<u64>,
     identity: Option<crate::atspi::AtspiIdentity>,
+    refetch: Option<&crate::atspi::RefetchContext>,
 ) -> anyhow::Result<(f64, f64)> {
-    let (xid, x, y) = resolve_element_local_coords_exact(pid, idx, xid_hint, identity)?;
+    let (xid, x, y) =
+        resolve_element_local_coords_exact_with_refetch(pid, idx, xid_hint, identity, refetch)?;
+    window_local_to_screen(xid, x, y)
+}
+
+fn element_screen_center_readonly_with_refetch(
+    pid: u32,
+    idx: usize,
+    xid_hint: Option<u64>,
+    identity: Option<crate::atspi::AtspiIdentity>,
+    refetch: Option<&crate::atspi::RefetchContext>,
+) -> anyhow::Result<(f64, f64)> {
+    let (xid, x, y) =
+        resolve_element_local_coords_inner(pid, idx, xid_hint, identity, refetch, false)?;
     window_local_to_screen(xid, x, y)
 }
 
@@ -1984,23 +2458,19 @@ fn focus_atspi_target(
     pid: u32,
     idx: usize,
     identity: Option<crate::atspi::AtspiIdentity>,
+    refetch: Option<&crate::atspi::RefetchContext>,
 ) -> anyhow::Result<bool> {
-    match identity {
-        Some(identity) => crate::atspi::focus_element_exact(pid, idx, identity),
-        None => crate::atspi::focus_element(pid, idx),
-    }
+    crate::atspi::native::focus_element_with_refetch(pid, idx, identity, refetch)
 }
 
 fn type_into_atspi_target(
     pid: u32,
     idx: usize,
     identity: Option<crate::atspi::AtspiIdentity>,
+    refetch: Option<&crate::atspi::RefetchContext>,
     text: &str,
 ) -> anyhow::Result<()> {
-    match identity {
-        Some(identity) => crate::atspi::type_into_editable_exact(pid, idx, identity, text),
-        None => crate::atspi::type_into_editable_at(pid, idx, text),
-    }
+    crate::atspi::native::type_into_editable_at_with_refetch(pid, idx, identity, refetch, text)
 }
 
 fn window_local_to_screen(xid: u64, x: f64, y: f64) -> anyhow::Result<(f64, f64)> {
@@ -2072,6 +2542,16 @@ fn type_text_structured_electron(text_len: usize) -> Value {
 /// recommend the pixel rung because their accessibility bridge can acknowledge
 /// a write the renderer never observes.
 fn type_text_ax_result(pid: u32, text_len: usize, route: &str) -> ToolResult {
+    use cua_driver_core::action_record::{
+        ActionEffect, ActionTransport, ActualDelivery, RequestedDelivery,
+    };
+    let record = linux_action_record(
+        ActionEffect::Unverifiable,
+        ActionTransport::LinuxAtSpiValue,
+        RequestedDelivery::Background,
+        ActualDelivery::Background,
+        None,
+    );
     if is_chromium_embedder(pid) {
         return ToolResult::text(format!(
             "📨 Sent (unverified) {text_len} character(s) ({route}). — Electron/web \
@@ -2080,10 +2560,12 @@ fn type_text_ax_result(pid: u32, text_len: usize, route: &str) -> ToolResult {
              screenshot; if it didn't land, re-type with the px form (pass x,y to \
              pixel-focus the field)."
         ))
-        .with_structured(type_text_structured_electron(text_len));
+        .with_structured(type_text_structured_electron(text_len))
+        .with_action_record(record);
     }
     ToolResult::text(format!("Typed {text_len} character(s) ({route})."))
         .with_structured(type_text_structured("ax", text_len, false))
+        .with_action_record(record)
 }
 
 /// True when `pid` is a Chromium-based embedder — a Chrome/Chromium browser or
@@ -2352,22 +2834,56 @@ async fn mpx_text(args: &Value, xid: u64, text: String) -> ToolResult {
     }
 }
 
+fn desktop_hid_action_record() -> cua_driver_core::action_record::ActionExecutionRecord {
+    use cua_driver_core::action_record::{
+        ActionEffect, ActionExecutionRecord, ActionTransport, ActualDelivery, RequestedDelivery,
+    };
+    ActionExecutionRecord::builder(
+        ActionEffect::Unverifiable,
+        ActionTransport::LinuxXTest,
+        RequestedDelivery::NotApplicable,
+    )
+    .actual_delivery(ActualDelivery::Foreground)
+    .build()
+    .expect("desktop hid action record is valid")
+}
+
+fn linux_action_record(
+    effect: cua_driver_core::action_record::ActionEffect,
+    transport: cua_driver_core::action_record::ActionTransport,
+    requested_delivery: cua_driver_core::action_record::RequestedDelivery,
+    actual_delivery: cua_driver_core::action_record::ActualDelivery,
+    evidence: Option<(cua_driver_core::action_record::EvidenceKind, String)>,
+) -> cua_driver_core::action_record::ActionExecutionRecord {
+    let mut builder = cua_driver_core::action_record::ActionExecutionRecord::builder(
+        effect,
+        transport,
+        requested_delivery,
+    )
+    .actual_delivery(actual_delivery);
+    if let Some((kind, detail)) = evidence {
+        builder = builder.evidence(cua_driver_core::action_record::ActionEvidence { kind, detail });
+    }
+    builder.build().expect("linux action record is valid")
+}
+
 fn background_key(
     session: &str,
     xid: u64,
     x_y: Option<(i32, i32)>,
     key: &str,
     modifiers: &[&str],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<cua_driver_core::action_record::ActionTransport> {
     if crate::input::real_keyboard_input_available() {
         crate::input::send_virtual_keyboard_key(session, xid, key, modifiers)?;
-        return Ok(());
+        return Ok(cua_driver_core::action_record::ActionTransport::LinuxUinput);
     }
     if let Some((x, y)) = x_y {
-        crate::input::send_key_at(xid, x, y, key, modifiers)
+        crate::input::send_key_at(xid, x, y, key, modifiers)?;
     } else {
-        crate::input::send_key(xid, key, modifiers)
+        crate::input::send_key(xid, key, modifiers)?;
     }
+    Ok(cua_driver_core::action_record::ActionTransport::LinuxXSendEvent)
 }
 
 /// Screen-absolute center of a window (top-left from translate_coordinates plus
@@ -2406,7 +2922,7 @@ fn x11_pixel_click_no_focus_steal(
     ly: i32,
     button: u8,
     count: usize,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<cua_driver_core::action_record::ActionTransport> {
     if crate::input::real_pointer_input_available() {
         if let Ok((sx, sy)) = window_local_to_screen(xid, lx as f64, ly as f64) {
             match crate::input::send_virtual_pointer_click(
@@ -2419,13 +2935,14 @@ fn x11_pixel_click_no_focus_steal(
                     count,
                 },
             ) {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(cua_driver_core::action_record::ActionTransport::LinuxUinput),
                 Err(error) if crate::input::is_uinput_unavailable(&error) => return Err(error),
                 Err(e) => return Err(e),
             }
         }
     }
-    crate::input::send_click(xid, lx, ly, count, button)
+    crate::input::send_click(xid, lx, ly, count, button)?;
+    Ok(cua_driver_core::action_record::ActionTransport::LinuxXSendEvent)
 }
 
 fn linux_input_error(error: anyhow::Error) -> ToolResult {
@@ -2444,6 +2961,38 @@ fn linux_input_error(error: anyhow::Error) -> ToolResult {
             "effect": "unverifiable",
             "input_dispatched": true,
         }))
+    } else if crate::atspi::is_stale_atspi_error(&error) {
+        ToolResult::computer_use_error("stale_element_token", error.to_string(), false)
+    } else if error.downcast_ref::<ElementNotVisible>().is_some() {
+        let message = error.to_string();
+        ToolResult::error(message.clone()).with_structured(json!({
+            "status": "refused",
+            "code": "element_not_visible",
+            "reason": message,
+            "sent": false,
+            "delivery": "not_delivered",
+            "retry": "safe",
+            "effect": "refused",
+            "refusal": {
+                "code": "element_not_visible",
+                "message": message,
+            },
+        }))
+    } else if error
+        .downcast_ref::<crate::input::TargetOccluded>()
+        .is_some()
+    {
+        ToolResult::computer_use_error("background_occluded", error.to_string(), false)
+    } else if error
+        .downcast_ref::<crate::input::PopupKeyboardGrab>()
+        .is_some()
+    {
+        ToolResult::computer_use_error("background_unavailable", error.to_string(), false)
+    } else if error
+        .downcast_ref::<crate::input::PointOutsideWindow>()
+        .is_some()
+    {
+        ToolResult::computer_use_error("invalid_arguments", error.to_string(), false)
     } else if let Some(reason) =
         error.downcast_ref::<crate::input::delivery::BackgroundUnavailable>()
     {
@@ -2451,6 +3000,7 @@ fn linux_input_error(error: anyhow::Error) -> ToolResult {
     } else if crate::input::is_uinput_unavailable(&error) {
         ToolResult::error(error.to_string()).with_structured(json!({
             "code": crate::input::UINPUT_UNAVAILABLE_CODE,
+            "sent": false,
         }))
     } else {
         ToolResult::error(error.to_string())
@@ -2900,8 +3450,9 @@ impl Tool for ClickTool {
                 ))
                 .with_structured(
                     json!({ "path": "xtest_desktop", "verified": false, "effect": "unverifiable" }),
-                ),
-                Ok(Err(e)) => ToolResult::error(format!("desktop-scope click failed: {e}")),
+                )
+                .with_action_record(desktop_hid_action_record()),
+                Ok(Err(e)) => linux_input_error(e),
                 Err(e) => ToolResult::error(format!("task error: {e}")),
             };
         }
@@ -2983,15 +3534,23 @@ impl Tool for ClickTool {
                 }
                 None => None,
             };
+            let refetch_ctx = xid_hint.map(|x| element_cache.refetch_context(pid, x, idx));
             let identity_for_center = exact_identity.clone();
+            let refetch_for_center = refetch_ctx.clone();
             // Resolve the element's screen center + its window FIRST, so the
             // agent cursor glides to the target *before* the click fires —
             // matching the coordinate path below and the macOS/Windows backends.
             // Previously perform_action ran inside this spawn_blocking, so the
             // app updated before the cursor visibly arrived.
             let (xid, sx, sy) = tokio::task::spawn_blocking(move || -> (u64, f64, f64) {
-                let (cx, cy) = element_screen_center_exact(pid, idx, xid_hint, identity_for_center)
-                    .unwrap_or((0.0, 0.0));
+                let (cx, cy) = element_screen_center_readonly_with_refetch(
+                    pid,
+                    idx,
+                    xid_hint,
+                    identity_for_center,
+                    refetch_for_center.as_ref(),
+                )
+                .unwrap_or((0.0, 0.0));
                 let xid = xid_hint
                     .or_else(|| {
                         crate::x11::list_windows(Some(pid))
@@ -3033,13 +3592,21 @@ impl Tool for ClickTool {
                 && modifiers.is_empty()
             {
                 let identity_for_action = exact_identity.clone();
-                let ax_result = tokio::task::spawn_blocking(move || match identity_for_action {
-                    Some(identity) => crate::atspi::perform_action_exact(pid, idx, identity),
-                    None => crate::atspi::perform_action(pid, idx),
+                let refetch_for_action = refetch_ctx.clone();
+                let ax_result = tokio::task::spawn_blocking(move || {
+                    crate::atspi::native::perform_action_with_refetch(
+                        pid,
+                        idx,
+                        identity_for_action,
+                        refetch_for_action.as_ref(),
+                    )
                 })
                 .await;
                 let ax_result = match ax_result {
-                    Ok(Err(error)) if crate::atspi::native::input_was_dispatched(&error) => {
+                    Ok(Err(error))
+                        if crate::atspi::native::input_was_dispatched(&error)
+                            || crate::atspi::is_stale_atspi_error(&error) =>
+                    {
                         return linux_input_error(error);
                     }
                     Err(error) => {
@@ -3048,6 +3615,9 @@ impl Tool for ClickTool {
                     result => result,
                 };
                 if let Ok(Ok((_action, suspected_noop))) = ax_result {
+                    use cua_driver_core::action_record::{
+                        ActionEffect, ActionTransport, ActualDelivery, RequestedDelivery,
+                    };
                     let mut structured = json!({
                         "path": "ax",
                         "verified": false,
@@ -3056,8 +3626,20 @@ impl Tool for ClickTool {
                     if suspected_noop {
                         structured["escalation"] = non_ax_escalation();
                     }
+                    let effect = if suspected_noop {
+                        ActionEffect::SuspectedNoop
+                    } else {
+                        ActionEffect::Unverifiable
+                    };
                     return ToolResult::text(format!("Clicked element [{idx}] (pid {pid})."))
-                        .with_structured(structured);
+                        .with_structured(structured)
+                        .with_action_record(linux_action_record(
+                            effect,
+                            ActionTransport::LinuxAtSpiAction,
+                            RequestedDelivery::Background,
+                            ActualDelivery::Background,
+                            None,
+                        ));
                 }
             }
             if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
@@ -3075,44 +3657,73 @@ impl Tool for ClickTool {
             }
             // The AX route was unavailable. Fall back to a target-addressed
             // X11 event for toolkits that accept it.
-            let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                let (xid2, lx, ly) =
-                    resolve_element_local_coords_exact(pid, idx, xid_hint, exact_identity.clone())?;
-                let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+            let refetch_for_fallback = refetch_ctx.clone();
+            let result = tokio::task::spawn_blocking(
+                move || -> anyhow::Result<cua_driver_core::action_record::ActionTransport> {
+                    let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
 
-                // An explicit X11 foreground request needs the real XTest path
-                // even for a plain click. Some native widgets (notably GTK
-                // selectable rows) expose bounds but no AT-SPI Action and
-                // ignore a targeted XSendEvent; limiting XTest to modified
-                // clicks made those rows addressable but not selectable.
-
-                if delivery.is_foreground() {
-                    crate::input::with_x11_foreground(xid2, 80, || {
-                        let (sx, sy) =
-                            element_screen_center_exact(pid, idx, Some(xid2), exact_identity)?;
-                        crate::input::send_click_xtest_desktop_with_modifiers(
-                            sx.round() as i32,
-                            sy.round() as i32,
-                            button,
-                            count,
-                            &modifier_refs,
-                        )
-                    })
-                } else if modifiers.is_empty() {
-                    x11_pixel_click_no_focus_steal(
-                        &cursor_id, xid2, lx as i32, ly as i32, button, count,
-                    )
-                } else {
-                    crate::input::send_click_with_modifiers(
-                        xid2,
-                        lx as i32,
-                        ly as i32,
-                        count,
-                        button,
-                        &modifier_refs,
-                    )
-                }
-            })
+                    // An explicit X11 foreground request needs the real XTest path
+                    // even for a plain click. Some native widgets (notably GTK
+                    // selectable rows) expose bounds but no AT-SPI Action and
+                    // ignore a targeted XSendEvent; limiting XTest to modified
+                    // clicks made those rows addressable but not selectable.
+                    //
+                    // Resolve the target window first and run scroll-reveal
+                    // inside `with_x11_foreground` so wheel reveal sees the
+                    // raised, unoccluded window.
+                    if delivery.is_foreground() {
+                        let xid2 = if let Some(x) = xid_hint {
+                            x
+                        } else {
+                            crate::x11::list_windows(Some(pid))
+                                .into_iter()
+                                .next()
+                                .map(|w| w.xid)
+                                .ok_or_else(|| anyhow::anyhow!("No windows for pid {pid}"))?
+                        };
+                        crate::input::with_x11_foreground(xid2, 80, || {
+                            let (sx, sy) = element_screen_center_exact_with_refetch(
+                                pid,
+                                idx,
+                                Some(xid2),
+                                exact_identity,
+                                refetch_for_fallback.as_ref(),
+                            )?;
+                            crate::input::send_click_xtest_desktop_with_modifiers(
+                                sx.round() as i32,
+                                sy.round() as i32,
+                                button,
+                                count,
+                                &modifier_refs,
+                            )
+                        })?;
+                        Ok(cua_driver_core::action_record::ActionTransport::LinuxXTest)
+                    } else {
+                        let (xid2, lx, ly) = resolve_element_local_coords_exact_with_refetch(
+                            pid,
+                            idx,
+                            xid_hint,
+                            exact_identity,
+                            refetch_for_fallback.as_ref(),
+                        )?;
+                        if modifiers.is_empty() {
+                            x11_pixel_click_no_focus_steal(
+                                &cursor_id, xid2, lx as i32, ly as i32, button, count,
+                            )
+                        } else {
+                            crate::input::send_click_with_modifiers(
+                                xid2,
+                                lx as i32,
+                                ly as i32,
+                                count,
+                                button,
+                                &modifier_refs,
+                            )?;
+                            Ok(cua_driver_core::action_record::ActionTransport::LinuxXSendEvent)
+                        }
+                    }
+                },
+            )
             .await;
             return match result {
                 // An element click is never driver-verifiable (no read-back) —
@@ -3120,16 +3731,31 @@ impl Tool for ClickTool {
                 // the richer signal: a passive/role-mismatched AT-SPI actuation is
                 // a likely no-op (→ cross to vision/pixel), otherwise the dispatch
                 // was fine but unconfirmable.
-                Ok(Ok(())) => {
+                Ok(Ok(transport)) => {
+                    use cua_driver_core::action_record::{
+                        ActionEffect, ActionTransport, ActualDelivery, RequestedDelivery,
+                    };
                     let structured = json!({
                         "path": "x11_pixel",
                         "verified": false,
                         "effect": "unverifiable",
                     });
+                    let record = if transport == ActionTransport::LinuxXTest {
+                        desktop_hid_action_record()
+                    } else {
+                        linux_action_record(
+                            ActionEffect::Unverifiable,
+                            transport,
+                            RequestedDelivery::Background,
+                            ActualDelivery::Background,
+                            None,
+                        )
+                    };
                     ToolResult::text(format!("Clicked element [{idx}] (pid {pid})."))
                         .with_structured(structured)
+                        .with_action_record(record)
                 }
-                Ok(Err(e)) => ToolResult::error(format!("AT-SPI element click failed: {e}")),
+                Ok(Err(e)) => linux_input_error(e),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
         }
@@ -3188,79 +3814,76 @@ impl Tool for ClickTool {
         // delivery_mode: background (default) = no-focus-steal injection;
         // foreground = activate the target window (EWMH) first, then inject,
         // then restore prior active. Mirrors macOS/Windows.
-        let result = tokio::task::spawn_blocking(move || -> anyhow::Result<&'static str> {
-            let inject = |fg: bool| -> anyhow::Result<&'static str> {
-                if !fg && button == 1 && count == 1 && modifiers_for_task.is_empty() {
-                    let (sx, sy) = window_local_to_screen(xid, xi as f64, yi as f64)?;
-                    match crate::atspi::perform_action_at_screen_point(
-                        pid,
-                        xid,
-                        sx.round() as i32,
-                        sy.round() as i32,
-                    ) {
-                        Ok(Some(_)) => return Ok("x11_atspi"),
-                        Err(error) if crate::atspi::native::input_was_dispatched(&error) => {
-                            return Err(error)
-                        }
-                        _ => {}
-                    }
-                }
-                if !fg
-                    && !crate::input::real_pointer_input_available()
-                    && (is_gtk_process(pid) || is_webkitgtk_embedder(pid))
-                {
-                    return Ok("background_unavailable");
-                }
-                if fg {
-                    // Foreground: the window is already activated. Deliver a REAL
-                    // XTest warp+button click. Synthetic XSendEvent button events
-                    // are dropped by GTK/Qt/Chromium/Firefox, and the MPX uinput
-                    // path needs /dev/uinput, which headless X servers
-                    // (Xvfb/Xtigervnc) lack — so neither focuses the clicked
-                    // widget. XTest is accepted as real input and gives the
-                    // widget keyboard focus, so a following type lands.
-                    if let Ok((sx, sy)) = window_local_to_screen(xid, xi as f64, yi as f64) {
-                        let modifier_refs: Vec<&str> =
-                            modifiers_for_task.iter().map(String::as_str).collect();
-                        crate::input::send_click_xtest_desktop_with_modifiers(
+        let result = tokio::task::spawn_blocking(
+            move || -> anyhow::Result<(&'static str, cua_driver_core::action_record::ActionTransport)> {
+                use cua_driver_core::action_record::ActionTransport;
+                let inject = |fg: bool| -> anyhow::Result<(&'static str, ActionTransport)> {
+                    if !fg && button == 1 && count == 1 && modifiers_for_task.is_empty() {
+                        let (sx, sy) = window_local_to_screen(xid, xi as f64, yi as f64)?;
+                        match crate::atspi::perform_action_at_screen_point(
+                            pid,
+                            xid,
                             sx.round() as i32,
                             sy.round() as i32,
+                        ) {
+                            Ok(Some(_)) => return Ok(("x11_atspi", ActionTransport::LinuxAtSpiAction)),
+                            Err(error) if crate::atspi::native::input_was_dispatched(&error) => {
+                                return Err(error)
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !fg
+                        && !crate::input::real_pointer_input_available()
+                        && (is_gtk_process(pid) || is_webkitgtk_embedder(pid))
+                    {
+                        return Ok(("background_unavailable", ActionTransport::LinuxXSendEvent));
+                    }
+                    if fg {
+                        if let Ok((sx, sy)) = window_local_to_screen(xid, xi as f64, yi as f64) {
+                            let modifier_refs: Vec<&str> =
+                                modifiers_for_task.iter().map(String::as_str).collect();
+                            crate::input::send_click_xtest_desktop_with_modifiers(
+                                sx.round() as i32,
+                                sy.round() as i32,
+                                button,
+                                count,
+                                &modifier_refs,
+                            )?;
+                            return Ok(("x11_xtest_fg", ActionTransport::LinuxXTest));
+                        }
+                    }
+                    let transport = if modifiers_for_task.is_empty() {
+                        x11_pixel_click_no_focus_steal(
+                            &cursor_id_for_task,
+                            xid,
+                            xi,
+                            yi,
+                            button,
+                            count,
+                        )?
+                    } else {
+                        let modifier_refs: Vec<&str> =
+                            modifiers_for_task.iter().map(String::as_str).collect();
+                        x11_pixel_click_no_focus_steal_modifiers(
+                            xid,
+                            xi,
+                            yi,
                             button,
                             count,
                             &modifier_refs,
                         )?;
-                        return Ok("x11_xtest_fg");
-                    }
-                }
-                if modifiers_for_task.is_empty() {
-                    x11_pixel_click_no_focus_steal(
-                        &cursor_id_for_task,
-                        xid,
-                        xi,
-                        yi,
-                        button,
-                        count,
-                    )?;
+                        ActionTransport::LinuxXSendEvent
+                    };
+                    Ok((if fg { "x11_pixel_fg" } else { "x11_pixel" }, transport))
+                };
+                if delivery.is_foreground() {
+                    crate::input::with_x11_foreground(xid, 80, || inject(true))
                 } else {
-                    let modifier_refs: Vec<&str> =
-                        modifiers_for_task.iter().map(String::as_str).collect();
-                    x11_pixel_click_no_focus_steal_modifiers(
-                        xid,
-                        xi,
-                        yi,
-                        button,
-                        count,
-                        &modifier_refs,
-                    )?;
+                    inject(false)
                 }
-                Ok(if fg { "x11_pixel_fg" } else { "x11_pixel" })
-            };
-            if delivery.is_foreground() {
-                crate::input::with_x11_foreground(xid, 80, || inject(true))
-            } else {
-                inject(false)
-            }
-        })
+            },
+        )
         .await;
         let mode_label = if delivery.is_foreground() {
             "foreground"
@@ -3268,7 +3891,7 @@ impl Tool for ClickTool {
             "background"
         };
         match result {
-            Ok(Ok("background_unavailable")) => {
+            Ok(Ok(("background_unavailable", _))) => {
                 crate::input::delivery::background_unavailable_error(
                     crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
                 )
@@ -3276,10 +3899,33 @@ impl Tool for ClickTool {
             // A pixel/coordinate click is never driver-verifiable (no read-back) —
             // verified:false, effect:"unverifiable"; the caller confirms via
             // screenshot. path reports the rung taken.
-            Ok(Ok(path)) => ToolResult::text(format!(
-                "✅ Clicked at ({x:.1}, {y:.1}) × {count} (delivery_mode={mode_label})."
-            ))
-            .with_structured(json!({ "path": path, "verified": false, "effect": "unverifiable" })),
+            Ok(Ok((path, transport))) => {
+                use cua_driver_core::action_record::{
+                    ActionEffect, ActionTransport, ActualDelivery, RequestedDelivery,
+                };
+                let record = if transport == ActionTransport::LinuxXTest {
+                    desktop_hid_action_record()
+                } else {
+                    let req = if delivery.is_foreground() {
+                        RequestedDelivery::Foreground
+                    } else {
+                        RequestedDelivery::Background
+                    };
+                    let actual = if delivery.is_foreground() {
+                        ActualDelivery::Foreground
+                    } else {
+                        ActualDelivery::Background
+                    };
+                    linux_action_record(ActionEffect::Unverifiable, transport, req, actual, None)
+                };
+                ToolResult::text(format!(
+                    "✅ Clicked at ({x:.1}, {y:.1}) × {count} (delivery_mode={mode_label})."
+                ))
+                .with_structured(
+                    json!({ "path": path, "verified": false, "effect": "unverifiable" }),
+                )
+                .with_action_record(record)
+            }
             Ok(Err(e)) => linux_input_error(e),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
@@ -3327,6 +3973,14 @@ async fn focus_by_pixel(
     .invoke(click_args)
     .await;
     if focus.is_error == Some(true) {
+        if focus
+            .structured_content
+            .as_ref()
+            .and_then(|v| v.get("code"))
+            .is_some()
+        {
+            return Err(focus);
+        }
         return Err(ToolResult::error(format!(
             "focus pixel-click at ({x:.0},{y:.0}) failed."
         )));
@@ -3388,7 +4042,8 @@ impl Tool for TypeTextTool {
                 Ok(Ok(())) => ToolResult::text("Typed text into the focused desktop application.")
                     .with_structured(
                         json!({"scope":"desktop","path":path,"effect":"unverifiable"}),
-                    ),
+                    )
+                    .with_action_record(desktop_hid_action_record()),
                 Ok(Err(error)) => linux_input_error(error),
                 Err(error) => ToolResult::error(format!("Task error: {error}")),
             };
@@ -3485,6 +4140,8 @@ impl Tool for TypeTextTool {
             }
         }
 
+        let refetch_ctx =
+            resolved_elem_idx.map(|idx| element_cache.refetch_context(pid, xid, idx));
         let cursor_id = resolve_cursor_key(&args);
         if let Some(idx) = resolved_elem_idx {
             crate::overlay::send_command_for(
@@ -3492,8 +4149,15 @@ impl Tool for TypeTextTool {
                 cursor_overlay::OverlayCommand::PinAbove(xid),
             );
             let identity_for_center = exact_identity.clone();
+            let refetch_for_center = refetch_ctx.clone();
             if let Ok(Ok((screen_x, screen_y))) = tokio::task::spawn_blocking(move || {
-                element_screen_center_exact(pid, idx, Some(xid), identity_for_center)
+                element_screen_center_readonly_with_refetch(
+                    pid,
+                    idx,
+                    Some(xid),
+                    identity_for_center,
+                    refetch_for_center.as_ref(),
+                )
             })
             .await
             {
@@ -3543,15 +4207,25 @@ impl Tool for TypeTextTool {
         if let Some(idx) = resolved_elem_idx {
             let text_at = text.clone();
             let identity_for_type = exact_identity.clone();
+            let refetch_for_type = refetch_ctx.clone();
             let targeted = tokio::task::spawn_blocking(move || {
-                type_into_atspi_target(pid, idx, identity_for_type, &text_at)
+                type_into_atspi_target(
+                    pid,
+                    idx,
+                    identity_for_type,
+                    refetch_for_type.as_ref(),
+                    &text_at,
+                )
             })
             .await;
             match targeted {
                 Ok(Ok(())) => {
                     return type_text_ax_result(pid, text_len, "via targeted AT-SPI");
                 }
-                Ok(Err(error)) if crate::atspi::native::input_was_dispatched(&error) => {
+                Ok(Err(error))
+                    if crate::atspi::native::input_was_dispatched(&error)
+                        || crate::atspi::is_stale_atspi_error(&error) =>
+                {
                     return linux_input_error(error);
                 }
                 Err(error) => {
@@ -3602,10 +4276,32 @@ impl Tool for TypeTextTool {
                         crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
                     )
                 }
-                Ok(Ok(path)) => ToolResult::text(format!(
-                    "Typed {text_len} character(s) (terminal emulator: pty/XTest key events)."
-                ))
-                .with_structured(type_text_structured(path, text_len, false)),
+                Ok(Ok(path)) => {
+                    use cua_driver_core::action_record::{
+                        ActionEffect, ActionTransport, ActualDelivery, RequestedDelivery,
+                    };
+                    let record = if path == "pty" {
+                        let req = if delivery.is_foreground() {
+                            RequestedDelivery::Foreground
+                        } else {
+                            RequestedDelivery::Background
+                        };
+                        linux_action_record(
+                            ActionEffect::Unverifiable,
+                            ActionTransport::LinuxPty,
+                            req,
+                            ActualDelivery::Background,
+                            None,
+                        )
+                    } else {
+                        desktop_hid_action_record()
+                    };
+                    ToolResult::text(format!(
+                        "Typed {text_len} character(s) (terminal emulator: pty/XTest key events)."
+                    ))
+                    .with_structured(type_text_structured(path, text_len, false))
+                    .with_action_record(record)
+                }
                 Ok(Err(e)) => linux_input_error(e),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
@@ -3623,10 +4319,16 @@ impl Tool for TypeTextTool {
             let text_f = text.clone();
             let idx = resolved_elem_idx;
             let identity_for_focus = exact_identity.clone();
+            let refetch_for_focus = refetch_ctx.clone();
             let result = tokio::task::spawn_blocking(move || {
                 crate::input::with_x11_foreground(xid, 80, || {
                     if let Some(idx) = idx {
-                        if !focus_atspi_target(pid, idx, identity_for_focus)? {
+                        if !focus_atspi_target(
+                            pid,
+                            idx,
+                            identity_for_focus,
+                            refetch_for_focus.as_ref(),
+                        )? {
                             anyhow::bail!(
                                 "AT-SPI Component.GrabFocus returned false for element {idx}"
                             );
@@ -3644,7 +4346,8 @@ impl Tool for TypeTextTool {
                     "key_events_fg",
                     text_len,
                     false,
-                )),
+                ))
+                .with_action_record(desktop_hid_action_record()),
                 Ok(Err(e)) => linux_input_error(e),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
@@ -3675,28 +4378,48 @@ impl Tool for TypeTextTool {
                 return background_keyboard_refusal();
             }
             let text_f = text.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                if inject_terminal_input(pid, xid, &text_f)? {
-                    return Ok(());
-                }
-                // XTest (real input to the focused window), NOT XSendEvent: GTK/Qt
-                // drop synthetic key events, so a spreadsheet cell / canvas would
-                // stay empty. The click that gave this widget focus already put it
-                // under the X input focus, so XTest-to-focus lands correctly.
-                crate::input::with_x11_foreground(xid, 80, || {
-                    crate::input::send_type_text_xtest(&text_f)
-                })
-            })
+            let result = tokio::task::spawn_blocking(
+                move || -> anyhow::Result<cua_driver_core::action_record::ActionTransport> {
+                    if inject_terminal_input(pid, xid, &text_f)? {
+                        return Ok(cua_driver_core::action_record::ActionTransport::LinuxPty);
+                    }
+                    // XTest (real input to the focused window), NOT XSendEvent: GTK/Qt
+                    // drop synthetic key events, so a spreadsheet cell / canvas would
+                    // stay empty. The click that gave this widget focus already put it
+                    // under the X input focus, so XTest-to-focus lands correctly.
+                    crate::input::with_x11_foreground(xid, 80, || {
+                        crate::input::send_type_text_xtest(&text_f)
+                    })?;
+                    Ok(cua_driver_core::action_record::ActionTransport::LinuxXTest)
+                },
+            )
             .await;
             return match result {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "Typed {text_len} character(s) into the focused widget."
-                ))
-                .with_structured(type_text_structured(
-                    "key_events",
-                    text_len,
-                    false,
-                )),
+                Ok(Ok(transport)) => {
+                    use cua_driver_core::action_record::{
+                        ActionEffect, ActionTransport, ActualDelivery, RequestedDelivery,
+                    };
+                    let record = if transport == ActionTransport::LinuxPty {
+                        linux_action_record(
+                            ActionEffect::Unverifiable,
+                            ActionTransport::LinuxPty,
+                            RequestedDelivery::Foreground,
+                            ActualDelivery::Background,
+                            None,
+                        )
+                    } else {
+                        desktop_hid_action_record()
+                    };
+                    ToolResult::text(format!(
+                        "Typed {text_len} character(s) into the focused widget."
+                    ))
+                    .with_structured(type_text_structured(
+                        "key_events",
+                        text_len,
+                        false,
+                    ))
+                    .with_action_record(record)
+                }
                 Ok(Err(e)) => linux_input_error(e),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
@@ -3793,36 +4516,39 @@ impl Tool for TypeTextTool {
         // foreground = activate the window (EWMH), then synthesize REAL key
         // events to it via XTest — the escalation when background didn't land
         // (e.g. a GTK dialog whose widget ignores synthetic XSendEvent keys).
-        let result = tokio::task::spawn_blocking(move || -> anyhow::Result<&'static str> {
-            // Terminals: write to the pty master (focus-free, below the toolkit).
-            if inject_terminal_input(pid, xid, &text)? {
-                return Ok("key_events");
-            }
-            // GUI apps: X11 only routes keystrokes to the *focused* toplevel's
-            // focused widget, so background XSendEvent typing doesn't land. Fill
-            // the editable field via AT-SPI instead — focus-free and toolkit-
-            // agnostic. Fall back to Tk send or XSendEvent when no a11y field is exposed.
-            match crate::atspi::insert_text(pid, &text) {
-                Ok(true) => return Ok("ax"),
-                Err(error) if crate::atspi::native::input_was_dispatched(&error) => {
-                    return Err(error)
+        let result = tokio::task::spawn_blocking(
+            move || -> anyhow::Result<(&'static str, cua_driver_core::action_record::ActionTransport)> {
+                use cua_driver_core::action_record::ActionTransport;
+                // Terminals: write to the pty master (focus-free, below the toolkit).
+                if inject_terminal_input(pid, xid, &text)? {
+                    return Ok(("key_events", ActionTransport::LinuxPty));
                 }
-                _ => {}
-            }
-            // Tk apps: use Tk's `send` command (no AT-SPI bridge, so AT-SPI above
-            // returned false). This is the Tk-specific override, like CDP for Chromium.
-            if crate::input::inject_tk_send(&text).unwrap_or(false) {
-                return Ok("key_events");
-            }
-            if delivery.is_foreground() {
-                crate::input::with_x11_foreground(xid, 80, || {
-                    crate::input::send_type_text_xtest(&text)
-                })?;
-                Ok("key_events_fg")
-            } else {
-                Ok("background_unavailable")
-            }
-        })
+                // GUI apps: X11 only routes keystrokes to the *focused* toplevel's
+                // focused widget, so background XSendEvent typing doesn't land. Fill
+                // the editable field via AT-SPI instead — focus-free and toolkit-
+                // agnostic. Fall back to Tk send or XSendEvent when no a11y field is exposed.
+                match crate::atspi::insert_text(pid, &text) {
+                    Ok(true) => return Ok(("ax", ActionTransport::LinuxAtSpiValue)),
+                    Err(error) if crate::atspi::native::input_was_dispatched(&error) => {
+                        return Err(error)
+                    }
+                    _ => {}
+                }
+                // Tk apps: use Tk's `send` command (no AT-SPI bridge, so AT-SPI above
+                // returned false). This is the Tk-specific override, like CDP for Chromium.
+                if crate::input::inject_tk_send(&text).unwrap_or(false) {
+                    return Ok(("key_events", ActionTransport::LinuxXSendEvent));
+                }
+                if delivery.is_foreground() {
+                    crate::input::with_x11_foreground(xid, 80, || {
+                        crate::input::send_type_text_xtest(&text)
+                    })?;
+                    Ok(("key_events_fg", ActionTransport::LinuxXTest))
+                } else {
+                    Ok(("background_unavailable", ActionTransport::LinuxXSendEvent))
+                }
+            },
+        )
         .await;
         let mode_label = if delivery.is_foreground() {
             "foreground"
@@ -3833,16 +4559,38 @@ impl Tool for TypeTextTool {
             // AT-SPI's boolean acknowledges the EditableText call; it is not a
             // fresh value readback. Keep the result unverifiable and apply the
             // stricter Chromium escalation where appropriate.
-            Ok(Ok("ax")) => type_text_ax_result(
+            Ok(Ok(("ax", _))) => type_text_ax_result(
                 pid,
                 text_len,
                 &format!("via X11, delivery_mode={mode_label}"),
             ),
-            Ok(Ok("background_unavailable")) => background_keyboard_refusal(),
-            Ok(Ok(path)) => ToolResult::text(format!(
-                "Typed {text_len} character(s) (via X11, delivery_mode={mode_label})."
-            ))
-            .with_structured(type_text_structured(path, text_len, false)),
+            Ok(Ok(("background_unavailable", _))) => background_keyboard_refusal(),
+            Ok(Ok((path, transport))) => {
+                use cua_driver_core::action_record::{
+                    ActionEffect, ActionTransport, ActualDelivery, RequestedDelivery,
+                };
+                let record = if transport == ActionTransport::LinuxXTest {
+                    desktop_hid_action_record()
+                } else {
+                    let req = if delivery.is_foreground() {
+                        RequestedDelivery::Foreground
+                    } else {
+                        RequestedDelivery::Background
+                    };
+                    linux_action_record(
+                        ActionEffect::Unverifiable,
+                        transport,
+                        req,
+                        ActualDelivery::Background,
+                        None,
+                    )
+                };
+                ToolResult::text(format!(
+                    "Typed {text_len} character(s) (via X11, delivery_mode={mode_label})."
+                ))
+                .with_structured(type_text_structured(path, text_len, false))
+                .with_action_record(record)
+            }
             Ok(Err(e)) => linux_input_error(e),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
@@ -3903,7 +4651,8 @@ impl Tool for PressKeyTool {
                 Ok(Ok(())) => ToolResult::text(format!("Pressed desktop key '{display}'."))
                     .with_structured(
                         json!({"scope":"desktop","path":path,"effect":"unverifiable"}),
-                    ),
+                    )
+                    .with_action_record(desktop_hid_action_record()),
                 Ok(Err(error)) => linux_input_error(error),
                 Err(error) => ToolResult::error(format!("Task error: {error}")),
             };
@@ -4012,6 +4761,8 @@ impl Tool for PressKeyTool {
             );
         }
 
+        let refetch_ctx =
+            resolved_element_idx.map(|idx| element_cache.refetch_context(pid, xid, idx));
         let px_target = {
             if let (Some(cx), Some(cy)) = (px, py) {
                 let from_zoom = args.bool_or("from_zoom", false);
@@ -4029,7 +4780,18 @@ impl Tool for PressKeyTool {
                 {
                     return e;
                 }
-                Some((cx.round() as i32, cy.round() as i32))
+                let (mut sx, mut sy) = (cx, cy);
+                if from_zoom {
+                    if let Some(ctx) = self.state.zoom_registry.get(pid) {
+                        let (wx, wy) = ctx.zoom_to_window(sx, sy);
+                        sx = wx;
+                        sy = wy;
+                    }
+                } else if let Some(ratio) = self.state.resize_registry.ratio(pid, xid) {
+                    sx *= ratio;
+                    sy *= ratio;
+                }
+                Some((sx.round() as i32, sy.round() as i32))
             } else {
                 None
             }
@@ -4041,43 +4803,61 @@ impl Tool for PressKeyTool {
         // click restores the prior top-level before returning.
         let deliver_fg = delivery.is_foreground();
         let identity_for_focus = exact_identity.clone();
+        let refetch_for_focus = refetch_ctx.clone();
         let session_for_key = resolve_cursor_key(&args);
-        let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            if resolved_element_idx.is_none()
-                && mods.is_empty()
-                && matches!(key_for_task.to_ascii_lowercase().as_str(),"enter"|"return"|"kp_enter"|"kpenter"|"numpadenter")
-            {
-                if inject_terminal_input(pid, xid, "\n")? {
-                    return Ok(());
-                }
-            }
-            let m: Vec<&str> = mods.iter().map(String::as_str).collect();
-            // foreground: activate the window first, then inject a REAL key via
-            // XTest. Synthetic XSendEvent keys (`send_key`) are dropped by
-            // GTK/Qt/Chromium/Firefox, so the foreground rung must use XTest —
-            // it delivers to the now-focused window. background = direct
-            // XSendEvent (no focus steal) for apps that accept it.
-            if deliver_fg {
-                return crate::input::with_x11_foreground(xid, 80, || {
-                    if let Some(element_index) = resolved_element_idx {
-                        if !focus_atspi_target(pid, element_index, identity_for_focus)? {
-                            anyhow::bail!(
-                                "AT-SPI Component.GrabFocus returned false for element {element_index}"
-                            );
-                        }
+        let result = tokio::task::spawn_blocking(
+            move || -> anyhow::Result<cua_driver_core::action_record::ActionTransport> {
+                use cua_driver_core::action_record::ActionTransport;
+                if resolved_element_idx.is_none()
+                    && mods.is_empty()
+                    && matches!(
+                        key_for_task.to_ascii_lowercase().as_str(),
+                        "enter" | "return" | "kp_enter" | "kpenter" | "numpadenter"
+                    )
+                {
+                    if inject_terminal_input(pid, xid, "\n")? {
+                        return Ok(ActionTransport::LinuxPty);
                     }
-                    crate::input::send_key_xtest(&key_for_task, &m)
-                });
-            }
-            if let Some(element_index) = resolved_element_idx {
-                if !crate::atspi::focus_element(pid, element_index)? {
-                    anyhow::bail!(
-                        "AT-SPI Component.GrabFocus returned false for element {element_index}"
-                    );
                 }
-            }
-            background_key(&session_for_key,xid,px_target,&key_for_task,&m)
-        })
+                let m: Vec<&str> = mods.iter().map(String::as_str).collect();
+                // foreground: activate the window first, then inject a REAL key via
+                // XTest. Synthetic XSendEvent keys (`send_key`) are dropped by
+                // GTK/Qt/Chromium/Firefox, so the foreground rung must use XTest —
+                // it delivers to the now-focused window. background = direct
+                // XSendEvent (no focus steal) for apps that accept it.
+                if deliver_fg {
+                    crate::input::with_x11_foreground(xid, 80, || {
+                        if let Some(element_index) = resolved_element_idx {
+                            if !focus_atspi_target(
+                                pid,
+                                element_index,
+                                identity_for_focus,
+                                refetch_for_focus.as_ref(),
+                            )? {
+                                anyhow::bail!(
+                                    "AT-SPI Component.GrabFocus returned false for element {element_index}"
+                                );
+                            }
+                        }
+                        crate::input::send_key_xtest(&key_for_task, &m)
+                    })?;
+                    return Ok(ActionTransport::LinuxXTest);
+                }
+                if let Some(element_index) = resolved_element_idx {
+                    if !focus_atspi_target(
+                        pid,
+                        element_index,
+                        identity_for_focus,
+                        refetch_for_focus.as_ref(),
+                    )? {
+                        anyhow::bail!(
+                            "AT-SPI Component.GrabFocus returned false for element {element_index}"
+                        );
+                    }
+                }
+                background_key(&session_for_key, xid, px_target, &key_for_task, &m)
+            },
+        )
         .await;
         let mode_label = if deliver_fg {
             "foreground"
@@ -4085,9 +4865,29 @@ impl Tool for PressKeyTool {
             "background"
         };
         match result {
-            Ok(Ok(())) => {
+            Ok(Ok(transport)) => {
+                use cua_driver_core::action_record::{
+                    ActionEffect, ActionTransport, ActualDelivery, RequestedDelivery,
+                };
+                let record = if transport == ActionTransport::LinuxXTest {
+                    desktop_hid_action_record()
+                } else {
+                    let req = if deliver_fg {
+                        RequestedDelivery::Foreground
+                    } else {
+                        RequestedDelivery::Background
+                    };
+                    linux_action_record(
+                        ActionEffect::Unverifiable,
+                        transport,
+                        req,
+                        ActualDelivery::Background,
+                        None,
+                    )
+                };
                 ToolResult::text(format!("Pressed key '{key}' (delivery_mode={mode_label})."))
                     .with_structured(json!({ "verified": false, "delivery_mode": mode_label }))
+                    .with_action_record(record)
             }
             Ok(Err(e)) => linux_input_error(e),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
@@ -4177,7 +4977,8 @@ impl Tool for HotkeyTool {
                 Ok(Ok(())) => ToolResult::text(format!("Pressed desktop hotkey {display}."))
                     .with_structured(
                         json!({"scope":"desktop","path":path,"effect":"unverifiable"}),
-                    ),
+                    )
+                    .with_action_record(desktop_hid_action_record()),
                 Ok(Err(error)) => linux_input_error(error),
                 Err(error) => ToolResult::error(format!("Task error: {error}")),
             };
@@ -4299,8 +5100,14 @@ impl Tool for HotkeyTool {
 
         if let Some(element_index) = resolved_element_index {
             let identity_for_focus = exact_identity.clone();
+            let refetch_for_focus = element_cache.refetch_context(pid, xid, element_index);
             let focused = tokio::task::spawn_blocking(move || {
-                focus_atspi_target(pid, element_index, identity_for_focus)
+                focus_atspi_target(
+                    pid,
+                    element_index,
+                    identity_for_focus,
+                    Some(&refetch_for_focus),
+                )
             })
             .await;
             match focused {
@@ -4310,7 +5117,7 @@ impl Tool for HotkeyTool {
                         "AT-SPI Component.GrabFocus returned false for element {element_index}"
                     ))
                 }
-                Ok(Err(error)) => return ToolResult::error(error.to_string()),
+                Ok(Err(error)) => return linux_input_error(error),
                 Err(error) => return ToolResult::error(format!("Task error: {error}")),
             }
         }
@@ -4336,7 +5143,18 @@ impl Tool for HotkeyTool {
                 {
                     return e;
                 }
-                Some((cx.round() as i32, cy.round() as i32))
+                let (mut sx, mut sy) = (cx, cy);
+                if from_zoom {
+                    if let Some(ctx) = self.state.zoom_registry.get(pid) {
+                        let (wx, wy) = ctx.zoom_to_window(sx, sy);
+                        sx = wx;
+                        sy = wy;
+                    }
+                } else if let Some(ratio) = self.state.resize_registry.ratio(pid, xid) {
+                    sx *= ratio;
+                    sy *= ratio;
+                }
+                Some((sx.round() as i32, sy.round() as i32))
             } else {
                 None
             }
@@ -4344,19 +5162,23 @@ impl Tool for HotkeyTool {
         let deliver_fg = delivery.is_foreground();
 
         let session_for_key = resolve_cursor_key(&args);
-        let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            let m: Vec<&str> = mods.iter().map(String::as_str).collect();
-            // foreground: activate the target first, then inject the accelerator
-            // as REAL key events via XTest. Synthetic XSendEvent keys
-            // (`send_key`) are dropped by GTK/Qt/Chromium/Firefox, so the
-            // foreground rung must use XTest, which reaches the focused window.
-            if deliver_fg {
-                return crate::input::with_x11_foreground(xid, 80, || {
-                    crate::input::send_key_xtest(&key, &m)
-                });
-            }
-            background_key(&session_for_key, xid, px_target, &key, &m)
-        })
+        let result = tokio::task::spawn_blocking(
+            move || -> anyhow::Result<cua_driver_core::action_record::ActionTransport> {
+                use cua_driver_core::action_record::ActionTransport;
+                let m: Vec<&str> = mods.iter().map(String::as_str).collect();
+                // foreground: activate the target first, then inject the accelerator
+                // as REAL key events via XTest. Synthetic XSendEvent keys
+                // (`send_key`) are dropped by GTK/Qt/Chromium/Firefox, so the
+                // foreground rung must use XTest, which reaches the focused window.
+                if deliver_fg {
+                    crate::input::with_x11_foreground(xid, 80, || {
+                        crate::input::send_key_xtest(&key, &m)
+                    })?;
+                    return Ok(ActionTransport::LinuxXTest);
+                }
+                background_key(&session_for_key, xid, px_target, &key, &m)
+            },
+        )
         .await;
         let mode_label = if deliver_fg {
             "foreground"
@@ -4364,10 +5186,27 @@ impl Tool for HotkeyTool {
             "background"
         };
         match result {
-            Ok(Ok(())) => ToolResult::text(format!(
-                "Pressed {key_display} on pid {pid} (delivery_mode={mode_label})."
-            ))
-            .with_structured(json!({ "verified": false, "delivery_mode": mode_label })),
+            Ok(Ok(transport)) => {
+                use cua_driver_core::action_record::{
+                    ActionEffect, ActionTransport, ActualDelivery, RequestedDelivery,
+                };
+                let record = if transport == ActionTransport::LinuxXTest {
+                    desktop_hid_action_record()
+                } else {
+                    linux_action_record(
+                        ActionEffect::Unverifiable,
+                        transport,
+                        RequestedDelivery::Background,
+                        ActualDelivery::Background,
+                        None,
+                    )
+                };
+                ToolResult::text(format!(
+                    "Pressed {key_display} on pid {pid} (delivery_mode={mode_label})."
+                ))
+                .with_structured(json!({ "verified": false, "delivery_mode": mode_label }))
+                .with_action_record(record)
+            }
             Ok(Err(e)) => linux_input_error(e),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
@@ -4375,6 +5214,38 @@ impl Tool for HotkeyTool {
 }
 
 // ── set_value ─────────────────────────────────────────────────────────────────
+
+fn is_editable_text_role(role: Option<&str>) -> bool {
+    let Some(role) = role else {
+        return false;
+    };
+    let r = role.trim().to_ascii_lowercase();
+    matches!(
+        r.as_str(),
+        "entry"
+            | "text"
+            | "editable text"
+            | "password text"
+            | "document"
+            | "document text"
+            | "document web"
+            | "document frame"
+            | "combo box"
+            | "spin button"
+    )
+}
+
+fn is_set_value_unsupported_error(error: &anyhow::Error) -> bool {
+    if crate::atspi::is_stale_atspi_error(error) {
+        return false;
+    }
+    let msg = error.to_string().to_ascii_lowercase();
+    msg.contains("exposes neither editabletext nor value")
+        || msg.contains("settextcontents returned false")
+        || msg.contains("write_not_applied")
+        || msg.contains("not editable")
+        || msg.contains("unsupported")
+}
 
 pub struct SetValueTool {
     _state: Arc<ToolState>,
@@ -4386,7 +5257,7 @@ impl Tool for SetValueTool {
     fn def(&self) -> &ToolDef {
         SV_DEF.get_or_init(|| ToolDef {
             name: "set_value".into(),
-            description: "Set value of an AT-SPI element via SetValue action.".into(),
+            description: "Set value of an AT-SPI element via SetValue action, with foreground paste fallback for editable text controls when AT-SPI set_value is unsupported or delivery_mode is foreground.".into(),
             input_schema: json!({
                 "type":"object","required":["pid","value"],"properties":{
                     "session": cua_driver_core::tool_schema::session_schema(),
@@ -4395,7 +5266,8 @@ impl Tool for SetValueTool {
                     "element_index": cua_driver_core::tool_schema::element_index_schema(),
                     "element_token": cua_driver_core::tool_schema::element_token_schema(),
                     "snapshot_id": cua_driver_core::tool_schema::snapshot_id_schema(),
-                    "value":{"type":"string"}
+                    "value":{"type":"string"},
+                    "delivery_mode": crate::input::delivery::delivery_mode_schema()
                 },"additionalProperties":false
             }),
             read_only: false, destructive: true, idempotent: false, open_world: true,
@@ -4403,6 +5275,9 @@ impl Tool for SetValueTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        use cua_driver_core::action_record::{
+            ActionEffect, ActionTransport, ActualDelivery, EvidenceKind, RequestedDelivery,
+        };
         use cua_driver_core::tool_args::ArgsExt;
         let pid = match args.require_u32("pid") {
             Ok(v) => v,
@@ -4412,6 +5287,7 @@ impl Tool for SetValueTool {
             Ok(v) => v,
             Err(e) => return e,
         };
+        let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
         // Surface 6: element_token / element_index precedence resolution.
         let element_token_arg = args.opt_str("element_token");
         let revision_identity_required = element_token_arg
@@ -4450,15 +5326,24 @@ impl Tool for SetValueTool {
             Ok(identity) => identity,
             Err(error) => return error,
         };
+        let refetch_ctx = element_cache.refetch_context(pid, xid, idx);
+        let element_role = element_cache.get_element_role(pid, xid, idx);
+        let editable_control = is_editable_text_role(element_role.as_deref());
         let cursor_id = resolve_cursor_key(&args);
-        let value_for_task = value.clone();
         // Pulse the agent cursor onto the target element before writing, so a
         // value write gets the same visual feedback as a click — the viewer can
         // see *where* the agent is acting. No-op when the element bounds can't
         // be resolved or the overlay is disabled.
         let identity_for_center = exact_identity.clone();
+        let refetch_for_center = refetch_ctx.clone();
         if let Ok(Ok((sx, sy))) = tokio::task::spawn_blocking(move || {
-            element_screen_center_exact(pid, idx, Some(xid), identity_for_center)
+            element_screen_center_exact_with_refetch(
+                pid,
+                idx,
+                Some(xid),
+                identity_for_center,
+                Some(&refetch_for_center),
+            )
         })
         .await
         {
@@ -4471,13 +5356,416 @@ impl Tool for SetValueTool {
             }
             overlay_glide_to_for(&cursor_id, sx, sy).await;
         }
-        let result = tokio::task::spawn_blocking(move || match exact_identity {
-            Some(identity) => crate::atspi::set_value_exact(pid, idx, identity, &value_for_task),
-            None => crate::atspi::set_value(pid, idx, &value_for_task),
+
+        let mut use_foreground_fallback = delivery.is_foreground() && editable_control;
+        if !use_foreground_fallback {
+            let value_for_task = value.clone();
+            let identity_for_set = exact_identity.clone();
+            let refetch_for_set = refetch_ctx.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                crate::atspi::native::set_value_with_refetch(
+                    pid,
+                    idx,
+                    identity_for_set,
+                    Some(&refetch_for_set),
+                    &value_for_task,
+                )
+            })
+            .await;
+            match result {
+                Ok(Ok(())) => {
+                    let req = if delivery.is_foreground() {
+                        RequestedDelivery::Foreground
+                    } else {
+                        RequestedDelivery::Background
+                    };
+                    return ToolResult::text(format!("Set value of element [{idx}] to '{value}'."))
+                        .with_structured(json!({
+                            "effect": "confirmed",
+                            "route": "accessibility",
+                        }))
+                        .with_action_record(linux_action_record(
+                            ActionEffect::Confirmed,
+                            ActionTransport::LinuxAtSpiValue,
+                            req,
+                            ActualDelivery::Background,
+                            Some((
+                                EvidenceKind::ValueReadback,
+                                "AT-SPI value write verified via readback".into(),
+                            )),
+                        ));
+                }
+                Ok(Err(e)) if crate::atspi::is_stale_atspi_error(&e) => {
+                    return linux_input_error(e);
+                }
+                Ok(Err(e))
+                    if (editable_control && is_set_value_unsupported_error(&e))
+                        || delivery.is_foreground() =>
+                {
+                    use_foreground_fallback = true;
+                }
+                Ok(Err(e)) => return linux_input_error(e),
+                Err(e) => return ToolResult::error(format!("Task error: {e}")),
+            }
+        }
+
+        debug_assert!(use_foreground_fallback);
+        let value_for_paste = value.clone();
+        let identity_for_fallback = exact_identity;
+        let refetch_for_fallback = refetch_ctx;
+        let fallback_result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let is_terminal = is_terminal_process(pid) || crate::terminal::is_terminal_window(xid);
+            crate::input::with_x11_foreground(xid, 80, || {
+                let mut focused = match crate::atspi::native::focus_element_with_refetch(
+                    pid,
+                    idx,
+                    identity_for_fallback.clone(),
+                    Some(&refetch_for_fallback),
+                ) {
+                    Ok(ok) => ok,
+                    Err(err) if crate::atspi::is_stale_atspi_error(&err) => return Err(err),
+                    Err(_) => false,
+                };
+                match element_screen_center_exact_with_refetch(
+                    pid,
+                    idx,
+                    Some(xid),
+                    identity_for_fallback,
+                    Some(&refetch_for_fallback),
+                ) {
+                    Ok((sx, sy)) => {
+                        crate::input::send_click_xtest_desktop(
+                            sx.round() as i32,
+                            sy.round() as i32,
+                            1,
+                            1,
+                        )?;
+                        focused = true;
+                    }
+                    Err(err) if crate::atspi::is_stale_atspi_error(&err) => return Err(err),
+                    Err(_) => {}
+                }
+                if !focused {
+                    anyhow::bail!(
+                        "Could not focus or click element [{idx}] for set_value foreground fallback"
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                crate::input::send_key_xtest("a", &["ctrl"])?;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                crate::input::send_key_xtest("BackSpace", &[])?;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                if !value_for_paste.is_empty() {
+                    crate::input::paste_text_foreground(0, &value_for_paste, is_terminal)?;
+                }
+                Ok(())
+            })
+        })
+        .await;
+        match fallback_result {
+            Ok(Ok(())) => ToolResult::text(format!(
+                "Set value of element [{idx}] to '{value}' (via foreground paste fallback)."
+            ))
+            .with_structured(json!({
+                "path": "xtest_paste_fg",
+                "verified": false,
+                "effect": "unverifiable",
+            }))
+            .with_action_record(desktop_hid_action_record()),
+            Ok(Err(e)) => linux_input_error(e),
+            Err(e) => ToolResult::error(format!("Task error: {e}")),
+        }
+    }
+}
+
+// ── paste ─────────────────────────────────────────────────────────────────────
+
+pub struct PasteTool {
+    _state: Arc<ToolState>,
+}
+static PASTE_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
+
+#[async_trait]
+impl Tool for PasteTool {
+    fn def(&self) -> &ToolDef {
+        PASTE_DEF.get_or_init(|| ToolDef {
+            name: "paste".into(),
+            description: "Paste text at the caret using a temporary clipboard value, then restore the previous clipboard even if the operation fails.".into(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["pid", "text"],
+                "properties": {
+                    "session": cua_driver_core::tool_schema::session_schema(),
+                    "pid": { "type": "integer", "minimum": 1 },
+                    "window_id": { "type": "integer", "minimum": 1 },
+                    "element_index": cua_driver_core::tool_schema::element_index_schema(),
+                    "element_token": cua_driver_core::tool_schema::element_token_schema(),
+                    "snapshot_id": cua_driver_core::tool_schema::snapshot_id_schema(),
+                    "text": { "type": "string" },
+                    "format": { "type": "string", "enum": ["text"] },
+                    "app_context": { "type": "boolean" },
+                    "delivery_mode": crate::input::delivery::delivery_mode_schema()
+                },
+                "additionalProperties": false
+            }),
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: true,
+        })
+    }
+
+    async fn invoke(&self, args: Value) -> ToolResult {
+        use cua_driver_core::tool_args::ArgsExt;
+        let pid = match args.require_u32("pid") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let text = match args.require_str("text") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let element_token_arg = args.opt_str("element_token");
+        let revision_identity_required = element_token_arg
+            .as_deref()
+            .is_some_and(cua_driver_core::observation_revision::is_revision_token);
+        let window_id_arg = args.opt_u64("window_id");
+        let resolved = match cua_driver_core::element_token::resolve_element_args(
+            pid as i32,
+            args.opt_u64("element_index").map(|v| v as usize),
+            element_token_arg.as_deref(),
+            args.opt_str("snapshot_id").as_deref(),
+            window_id_arg.map(|v| v as u32),
+            "paste",
+        ) {
+            Ok(r) => r,
+            Err(e) => return e,
+        };
+        let element_cache = crate::atspi::cache::BoundElementCache::from_resolved(&resolved);
+        let (resolved_elem_idx, resolved_window_id) = match &resolved {
+            cua_driver_core::element_token::ResolvedElement::Element {
+                element_index,
+                window_id,
+                ..
+            } => (Some(*element_index), window_id.map(|v| v as u64)),
+            cua_driver_core::element_token::ResolvedElement::None => (None, None),
+        };
+        let xid = match window_id_arg.or(resolved_window_id) {
+            Some(x) => x,
+            None => {
+                let windows =
+                    tokio::task::spawn_blocking(move || crate::x11::list_windows(Some(pid)))
+                        .await
+                        .unwrap_or_default();
+                match windows.first() {
+                    Some(w) => w.xid,
+                    None => {
+                        return ToolResult::error(format!(
+                            "No windows found for pid {pid}. Provide window_id."
+                        ))
+                    }
+                }
+            }
+        };
+        let exact_identity = match resolved_elem_idx {
+            Some(idx) => {
+                match cached_atspi_identity(
+                    &element_cache,
+                    pid,
+                    xid,
+                    idx,
+                    revision_identity_required,
+                ) {
+                    Ok(identity) => identity,
+                    Err(error) => return error,
+                }
+            }
+            None => None,
+        };
+        let refetch_ctx = resolved_elem_idx.map(|idx| element_cache.refetch_context(pid, xid, idx));
+        let text_len = text.chars().count();
+        let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let is_terminal = is_terminal_process(pid) || crate::terminal::is_terminal_window(xid);
+            if let Some(idx) = resolved_elem_idx {
+                crate::input::with_x11_foreground(xid, 80, || {
+                    let focused = crate::atspi::native::focus_element_with_refetch(
+                        pid,
+                        idx,
+                        exact_identity,
+                        refetch_ctx.as_ref(),
+                    )?;
+                    if !focused {
+                        anyhow::bail!(
+                            "AT-SPI Component.GrabFocus returned false for element {idx}"
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    crate::input::paste_text_foreground(0, &text, is_terminal)
+                })
+            } else {
+                crate::input::paste_text_foreground(xid as u32, &text, is_terminal)
+            }
         })
         .await;
         match result {
-            Ok(Ok(())) => ToolResult::text(format!("Set value of element [{idx}] to '{value}'.")),
+            Ok(Ok(())) => ToolResult::text(format!("Pasted {text_len} character(s)."))
+                .with_structured(json!({
+                    "path": "xtest_paste_fg",
+                    "characters": text_len,
+                    "verified": false,
+                    "effect": "unverifiable",
+                }))
+                .with_action_record(desktop_hid_action_record()),
+            Ok(Err(e)) => linux_input_error(e),
+            Err(e) => ToolResult::error(format!("Task error: {e}")),
+        }
+    }
+}
+
+// ── select_text ───────────────────────────────────────────────────────────────
+
+pub struct SelectTextTool {
+    _state: Arc<ToolState>,
+}
+static SELECT_TEXT_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
+
+#[async_trait]
+impl Tool for SelectTextTool {
+    fn def(&self) -> &ToolDef {
+        SELECT_TEXT_DEF.get_or_init(|| ToolDef {
+            name: "select_text".into(),
+            description: "Select one unambiguous text match inside a target AT-SPI element. Does not change the field value.".into(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["pid", "text"],
+                "properties": {
+                    "session": cua_driver_core::tool_schema::session_schema(),
+                    "pid": { "type": "integer", "minimum": 1 },
+                    "window_id": { "type": "integer", "minimum": 1 },
+                    "element_index": cua_driver_core::tool_schema::element_index_schema(),
+                    "element_token": cua_driver_core::tool_schema::element_token_schema(),
+                    "snapshot_id": cua_driver_core::tool_schema::snapshot_id_schema(),
+                    "text": { "type": "string", "minLength": 1 }
+                },
+                "additionalProperties": false
+            }),
+            read_only: false,
+            destructive: false,
+            idempotent: true,
+            open_world: true,
+        })
+    }
+
+    async fn invoke(&self, args: Value) -> ToolResult {
+        use cua_driver_core::action_record::{
+            ActionEffect, ActionTransport, ActualDelivery, EvidenceKind, RequestedDelivery,
+        };
+        use cua_driver_core::tool_args::ArgsExt;
+        let pid = match args.require_u32("pid") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let text = match args.require_str("text") {
+            Ok(v) if !v.is_empty() => v,
+            Ok(_) => {
+                return ToolResult::computer_use_error(
+                    "invalid_arguments",
+                    "text must not be empty",
+                    false,
+                )
+            }
+            Err(e) => return e,
+        };
+        let element_token_arg = args.opt_str("element_token");
+        let revision_identity_required = element_token_arg
+            .as_deref()
+            .is_some_and(cua_driver_core::observation_revision::is_revision_token);
+        let window_id_arg = args.opt_u64("window_id");
+        let resolved = match cua_driver_core::element_token::resolve_element_args(
+            pid as i32,
+            args.opt_u64("element_index").map(|v| v as usize),
+            element_token_arg.as_deref(),
+            args.opt_str("snapshot_id").as_deref(),
+            window_id_arg.map(|v| v as u32),
+            "select_text",
+        ) {
+            Ok(r) => r,
+            Err(e) => return e,
+        };
+        let element_cache = crate::atspi::cache::BoundElementCache::from_resolved(&resolved);
+        let (idx, xid) = match resolved {
+            cua_driver_core::element_token::ResolvedElement::Element {
+                element_index,
+                window_id,
+                ..
+            } => {
+                let Some(xid) = window_id_arg.or_else(|| window_id.map(u64::from)) else {
+                    return ToolResult::error("select_text element target did not resolve a window");
+                };
+                (element_index, xid)
+            }
+            cua_driver_core::element_token::ResolvedElement::None => {
+                return ToolResult::error(
+                    "select_text requires element_index or element_token to address the target element.",
+                )
+            }
+        };
+        let identity = match cached_atspi_identity(
+            &element_cache,
+            pid,
+            xid,
+            idx,
+            revision_identity_required,
+        ) {
+            Ok(Some(identity)) => identity,
+            Ok(None) => {
+                return ToolResult::computer_use_error(
+                    "stale_element_token",
+                    "element no longer resolves to a live AT-SPI identity",
+                    false,
+                )
+            }
+            Err(error) => return error,
+        };
+        let refetch_ctx = element_cache.refetch_context(pid, xid, idx);
+        let text_for_task = text.clone();
+        let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            match crate::atspi::select_text_in_element(pid, &identity, &text_for_task) {
+                Ok(()) => Ok(()),
+                Err(err) if crate::atspi::is_stale_atspi_error(&err) => {
+                    if let Some(sig) = refetch_ctx.unique_signature.as_ref() {
+                        if let Ok(Some(fresh_id)) =
+                            crate::atspi::native::refetch_stale_element(pid, xid, sig)
+                        {
+                            return crate::atspi::select_text_in_element(
+                                pid,
+                                &fresh_id,
+                                &text_for_task,
+                            );
+                        }
+                    }
+                    Err(err)
+                }
+                Err(err) => Err(err),
+            }
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => ToolResult::text(format!("Selected text in element [{idx}]."))
+                .with_structured(json!({
+                    "effect": "confirmed",
+                    "route": "accessibility",
+                }))
+                .with_action_record(linux_action_record(
+                    ActionEffect::Confirmed,
+                    ActionTransport::LinuxAtSpiAction,
+                    RequestedDelivery::Background,
+                    ActualDelivery::Background,
+                    Some((
+                        EvidenceKind::AccessibilityReadback,
+                        "AT-SPI Text selection applied".into(),
+                    )),
+                )),
             Ok(Err(e)) => linux_input_error(e),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
@@ -4571,8 +5859,15 @@ impl Tool for PerformSecondaryActionTool {
             ))
             .with_structured(json!({ "code": "secondary_action_unavailable" }));
         }
+        let refetch_ctx = element_cache.refetch_context(pid, u64::from(window_id), element_index);
         let result = tokio::task::spawn_blocking(move || {
-            crate::atspi::perform_secondary_action(pid, element_index, identity, &requested)
+            crate::atspi::native::perform_secondary_action_with_refetch(
+                pid,
+                element_index,
+                identity,
+                Some(&refetch_ctx),
+                &requested,
+            )
         })
         .await;
         match result {
@@ -4597,6 +5892,9 @@ impl Tool for PerformSecondaryActionTool {
                     .build()
                     .expect("secondary AT-SPI action record is valid"),
                 ),
+            Ok(Err(error)) if crate::atspi::is_stale_atspi_error(&error) => {
+                linux_input_error(error)
+            }
             Ok(Err(error)) => ToolResult::error(error.to_string())
                 .with_structured(json!({ "code": "secondary_action_unavailable" })),
             Err(error) => ToolResult::error(format!("secondary action task failed: {error}")),
@@ -4606,8 +5904,16 @@ impl Tool for PerformSecondaryActionTool {
 
 // ── scroll ────────────────────────────────────────────────────────────────────
 
+fn scroll_ticks(by: &str, amount: usize) -> usize {
+    if by.eq_ignore_ascii_case("page") {
+        amount.saturating_mul(8).min(80)
+    } else {
+        amount
+    }
+}
+
 pub struct ScrollTool {
-    _state: Arc<ToolState>,
+    state: Arc<ToolState>,
 }
 static SCROLL_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
@@ -4657,7 +5963,11 @@ impl Tool for ScrollTool {
             let direction = input.direction.as_str().to_owned();
             let x = input.x.round() as i32;
             let y = input.y.round() as i32;
-            let amount = input.amount.unwrap_or(3).clamp(1, 50) as usize;
+            let by = input
+                .by
+                .unwrap_or(cua_driver_contract::ScrollBy::Line)
+                .as_str();
+            let amount = scroll_ticks(by, input.amount.unwrap_or(3).clamp(1, 50) as usize);
             let display = direction.clone();
 
             let path = "xtest";
@@ -4671,8 +5981,9 @@ impl Tool for ScrollTool {
                 Ok(Ok(())) => ToolResult::text(format!("Scrolled desktop {display} × {amount}."))
                     .with_structured(
                         json!({"scope":"desktop","path":path,"effect":"unverifiable"}),
-                    ),
-                Ok(Err(error)) => ToolResult::error(error.to_string()),
+                    )
+                    .with_action_record(desktop_hid_action_record()),
+                Ok(Err(error)) => linux_input_error(error),
                 Err(error) => ToolResult::error(format!("Task error: {error}")),
             };
         }
@@ -4684,7 +5995,8 @@ impl Tool for ScrollTool {
             Ok(v) => v,
             Err(e) => return e,
         };
-        let amount = args.u64_or("amount", 3).clamp(1, 50) as usize;
+        let by = args.str_or("by", "line");
+        let amount = scroll_ticks(&by, args.u64_or("amount", 3).clamp(1, 50) as usize);
         // Surface 6: resolve element_token / element_index. The Linux
         // scroll implementation today doesn't actually pre-focus the
         // element (X11 scroll buttons go to the window root), but the
@@ -4753,6 +6065,8 @@ impl Tool for ScrollTool {
             None => None,
         };
 
+        let refetch_ctx =
+            resolved_element_index.map(|idx| element_cache.refetch_context(pid, xid, idx));
         let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
         if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
             return refusal;
@@ -4764,19 +6078,23 @@ impl Tool for ScrollTool {
             {
                 let direction_for_ax = direction.clone();
                 let identity_for_scroll = exact_identity.clone();
-                let ax_result = tokio::task::spawn_blocking(move || match identity_for_scroll {
-                    Some(identity) => crate::atspi::scroll_element_exact(
+                let refetch_for_scroll = refetch_ctx.clone();
+                let ax_result = tokio::task::spawn_blocking(move || {
+                    crate::atspi::native::scroll_element_with_refetch(
                         pid,
                         idx,
-                        identity,
+                        identity_for_scroll,
+                        refetch_for_scroll.as_ref(),
                         &direction_for_ax,
                         amount,
-                    ),
-                    None => crate::atspi::scroll_element(pid, idx, &direction_for_ax, amount),
+                    )
                 })
                 .await;
                 let ax_result = match ax_result {
-                    Ok(Err(error)) if crate::atspi::native::input_was_dispatched(&error) => {
+                    Ok(Err(error))
+                        if crate::atspi::native::input_was_dispatched(&error)
+                            || crate::atspi::is_stale_atspi_error(&error) =>
+                    {
                         return linux_input_error(error);
                     }
                     Err(error) => {
@@ -4785,10 +6103,18 @@ impl Tool for ScrollTool {
                     result => result,
                 };
                 if matches!(ax_result, Ok(Ok(()))) {
+                    use cua_driver_core::action_record::{
+                        ActionEffect, ActionTransport, ActualDelivery, RequestedDelivery,
+                    };
                     let mode = if delivery.is_foreground() {
                         "foreground"
                     } else {
                         "background"
+                    };
+                    let req = if delivery.is_foreground() {
+                        RequestedDelivery::Foreground
+                    } else {
+                        RequestedDelivery::Background
                     };
                     return ToolResult::text(format!(
                         "Scrolled {direction} {amount} ticks via AT-SPI (delivery_mode:{mode})."
@@ -4797,7 +6123,14 @@ impl Tool for ScrollTool {
                         "path": "atspi",
                         "verified": false,
                         "delivery_mode": mode
-                    }));
+                    }))
+                    .with_action_record(linux_action_record(
+                        ActionEffect::Unverifiable,
+                        ActionTransport::LinuxAtSpiAction,
+                        req,
+                        ActualDelivery::Background,
+                        None,
+                    ));
                 }
             }
         }
@@ -4806,7 +6139,13 @@ impl Tool for ScrollTool {
             args.get("x").and_then(|value| value.as_f64()),
             args.get("y").and_then(|value| value.as_f64()),
         ) {
-            (Some(x), Some(y)) => Some((x, y)),
+            (Some(mut x), Some(mut y)) => {
+                if let Some(ratio) = self.state.resize_registry.ratio(pid, xid) {
+                    x *= ratio;
+                    y *= ratio;
+                }
+                Some((x, y))
+            }
             (None, None) => None,
             _ => return ToolResult::error("Pass both x and y to pixel-target scroll."),
         };
@@ -4836,8 +6175,15 @@ impl Tool for ScrollTool {
             cua_driver_core::element_token::ResolvedElement::Element { element_index, .. } => {
                 let idx = *element_index;
                 let identity_for_bounds = exact_identity.clone();
+                let refetch_for_bounds = refetch_ctx.clone();
                 match tokio::task::spawn_blocking(move || {
-                    resolve_element_local_coords_exact(pid, idx, Some(xid), identity_for_bounds)
+                    resolve_element_local_coords_exact_with_refetch(
+                        pid,
+                        idx,
+                        Some(xid),
+                        identity_for_bounds,
+                        refetch_for_bounds.as_ref(),
+                    )
                 })
                 .await
                 {
@@ -4845,11 +6191,7 @@ impl Tool for ScrollTool {
                         let screen = window_local_to_screen(xid, local_x, local_y).ok();
                         Some(((local_x, local_y), screen))
                     }
-                    Ok(Err(e)) => {
-                        return ToolResult::error(format!(
-                            "Could not resolve scroll element [{idx}] coordinates: {e}"
-                        ))
-                    }
+                    Ok(Err(e)) => return linux_input_error(e),
                     Err(e) => {
                         return ToolResult::error(format!(
                             "Scroll element coordinate task failed: {e}"
@@ -4864,7 +6206,6 @@ impl Tool for ScrollTool {
         };
 
         // X11 scroll buttons: 4=up, 5=down, 6=left, 7=right
-        // Note: "page" scroll is still per-click on X11; send more ticks for page.
         let button: u8 = match direction.as_str() {
             "up" => 4,
             "left" => 6,
@@ -4879,75 +6220,78 @@ impl Tool for ScrollTool {
             }
             _ => None,
         };
-        let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            // foreground: activate the window, then scroll, then restore — for
-            // surfaces that only route wheel events to the active window.
-            let x11_scroll = || -> anyhow::Result<()> {
-                // X11: synthetic Button4-7 XSendEvents are dropped by XInput2
-                // toolkits (GTK never scrolls). On a real Xorg host, drive a real
-                // wheel detent through the MPX uinput pointer over the window's
-                // center — libinput turns it into the XI2 smooth-scroll GTK reads —
-                // without stealing focus. Falls back to the legacy XSendEvent
-                // Button4-7 path on Xvfb / unsupported servers.
-                // Button → axis/sign: 4=up(+v) 5=down(-v) 6=left(-h) 7=right(+h).
-                if crate::input::real_pointer_input_available() {
-                    let pointer_point = element_point
-                        .and_then(|(_, screen)| screen)
-                        .map(|(x, y)| (x as i32, y as i32))
-                        .or_else(|| window_screen_center(xid).ok());
-                    if let Some((cx, cy)) = pointer_point {
-                        let horizontal = matches!(button, 6 | 7);
-                        let ticks = match button {
-                            4 | 7 => amount as i32,
-                            _ => -(amount as i32), // 5 (down) and 6 (left)
-                        };
-                        match crate::input::send_virtual_pointer_scroll(
-                            &cursor_id_for_task,
-                            &crate::input::VirtualPointerScroll {
-                                target_window: xid,
-                                x: cx,
-                                y: cy,
-                                horizontal,
-                                ticks,
-                            },
-                        ) {
-                            Ok(()) => return Ok(()),
-                            Err(error) if crate::input::is_uinput_unavailable(&error) => {
-                                return Err(error)
+        let refetch_for_fg = refetch_ctx;
+        let result = tokio::task::spawn_blocking(
+            move || -> anyhow::Result<cua_driver_core::action_record::ActionTransport> {
+                use cua_driver_core::action_record::ActionTransport;
+                // foreground: activate the window, then scroll, then restore — for
+                // surfaces that only route wheel events to the active window.
+                let x11_scroll = || -> anyhow::Result<ActionTransport> {
+                    if crate::input::real_pointer_input_available() {
+                        let pointer_point = element_point
+                            .and_then(|(_, screen)| screen)
+                            .map(|(x, y)| (x as i32, y as i32))
+                            .or_else(|| window_screen_center(xid).ok());
+                        if let Some((cx, cy)) = pointer_point {
+                            let horizontal = matches!(button, 6 | 7);
+                            let ticks = match button {
+                                4 | 7 => amount as i32,
+                                _ => -(amount as i32), // 5 (down) and 6 (left)
+                            };
+                            match crate::input::send_virtual_pointer_scroll(
+                                &cursor_id_for_task,
+                                &crate::input::VirtualPointerScroll {
+                                    target_window: xid,
+                                    x: cx,
+                                    y: cy,
+                                    horizontal,
+                                    ticks,
+                                },
+                            ) {
+                                Ok(()) => return Ok(ActionTransport::LinuxUinput),
+                                Err(error) if crate::input::is_uinput_unavailable(&error) => {
+                                    return Err(error)
+                                }
+                                Err(error) => return Err(error),
                             }
-                            Err(error) => return Err(error),
                         }
                     }
+                    let (local_x, local_y) =
+                        element_point.map(|(local, _)| local).unwrap_or((0.0, 0.0));
+                    crate::input::send_click(xid, local_x as i32, local_y as i32, amount, button)?;
+                    Ok(ActionTransport::LinuxXSendEvent)
+                };
+                if delivery.is_foreground() {
+                    crate::input::with_x11_foreground(xid, 80, || {
+                        let point = match element_index {
+                            Some(idx) => element_screen_center_exact_with_refetch(
+                                pid,
+                                idx,
+                                Some(xid),
+                                exact_identity,
+                                refetch_for_fg.as_ref(),
+                            )?,
+                            None => match element_point {
+                                Some(((x, y), _)) => window_local_to_screen(xid, x, y)?,
+                                None => {
+                                    let (x, y) = window_screen_center(xid)?;
+                                    (f64::from(x), f64::from(y))
+                                }
+                            },
+                        };
+                        crate::input::send_click_xtest_desktop(
+                            point.0 as i32,
+                            point.1 as i32,
+                            button,
+                            amount,
+                        )
+                    })?;
+                    Ok(ActionTransport::LinuxXTest)
+                } else {
+                    x11_scroll()
                 }
-                let (local_x, local_y) =
-                    element_point.map(|(local, _)| local).unwrap_or((0.0, 0.0));
-                crate::input::send_click(xid, local_x as i32, local_y as i32, amount, button)
-            };
-            if delivery.is_foreground() {
-                crate::input::with_x11_foreground(xid, 80, || {
-                    let point = match element_index {
-                        Some(idx) => {
-                            element_screen_center_exact(pid, idx, Some(xid), exact_identity)?
-                        }
-                        None => match element_point {
-                            Some(((x, y), _)) => window_local_to_screen(xid, x, y)?,
-                            None => {
-                                let (x, y) = window_screen_center(xid)?;
-                                (f64::from(x), f64::from(y))
-                            }
-                        },
-                    };
-                    crate::input::send_click_xtest_desktop(
-                        point.0 as i32,
-                        point.1 as i32,
-                        button,
-                        amount,
-                    )
-                })
-            } else {
-                x11_scroll()
-            }
-        })
+            },
+        )
         .await;
         let mode_label = if delivery.is_foreground() {
             "foreground"
@@ -4955,10 +6299,27 @@ impl Tool for ScrollTool {
             "background"
         };
         match result {
-            Ok(Ok(())) => ToolResult::text(format!(
-                "Scrolled {direction} {amount} ticks (delivery_mode={mode_label})."
-            ))
-            .with_structured(json!({ "verified": false, "delivery_mode": mode_label })),
+            Ok(Ok(transport)) => {
+                use cua_driver_core::action_record::{
+                    ActionEffect, ActionTransport, ActualDelivery, RequestedDelivery,
+                };
+                let record = if transport == ActionTransport::LinuxXTest {
+                    desktop_hid_action_record()
+                } else {
+                    linux_action_record(
+                        ActionEffect::Unverifiable,
+                        transport,
+                        RequestedDelivery::Background,
+                        ActualDelivery::Background,
+                        None,
+                    )
+                };
+                ToolResult::text(format!(
+                    "Scrolled {direction} {amount} ticks (delivery_mode={mode_label})."
+                ))
+                .with_structured(json!({ "verified": false, "delivery_mode": mode_label }))
+                .with_action_record(record)
+            }
             Ok(Err(e)) => linux_input_error(e),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
@@ -5063,16 +6424,31 @@ impl Tool for DoubleClickTool {
                 },
                 None => None,
             };
+            let refetch_ctx = xid_hint.map(|x| element_cache.refetch_context(pid, x, idx));
             let identity_for_bounds = exact_identity.clone();
+            let refetch_for_bounds = refetch_ctx.clone();
             let result = tokio::task::spawn_blocking(move || -> anyhow::Result<(u64, f64, f64)> {
-                resolve_element_local_coords_exact(pid, idx, xid_hint, identity_for_bounds)
+                resolve_element_local_coords_exact_with_refetch(
+                    pid,
+                    idx,
+                    xid_hint,
+                    identity_for_bounds,
+                    refetch_for_bounds.as_ref(),
+                )
             })
             .await;
             return match result {
                 Ok(Ok((xid, lx, ly))) => {
                     let identity_for_overlay = exact_identity.clone();
+                    let refetch_for_overlay = refetch_ctx.clone();
                     if let Ok(Ok((sx, sy))) = tokio::task::spawn_blocking(move || {
-                        element_screen_center_exact(pid, idx, Some(xid), identity_for_overlay)
+                        element_screen_center_exact_with_refetch(
+                            pid,
+                            idx,
+                            Some(xid),
+                            identity_for_overlay,
+                            refetch_for_overlay.as_ref(),
+                        )
                     })
                     .await
                     {
@@ -5090,35 +6466,55 @@ impl Tool for DoubleClickTool {
                     let lyi = ly as i32;
 
                     let cursor_id_for_task = cursor_id.clone();
-                    let click_result = tokio::task::spawn_blocking(move || {
-                        if delivery.is_foreground() {
-                            return crate::input::with_x11_foreground(xid, 80, || {
-                                let (sx, sy) = element_screen_center_exact(
-                                    pid,
-                                    idx,
-                                    Some(xid),
-                                    exact_identity,
-                                )?;
-                                crate::input::send_click_xtest_desktop(
-                                    sx.round() as i32,
-                                    sy.round() as i32,
-                                    1,
-                                    2,
-                                )
-                            });
-                        }
-                        x11_pixel_click_no_focus_steal(&cursor_id_for_task, xid, lxi, lyi, 1, 2)
-                    })
+                    let click_result = tokio::task::spawn_blocking(
+                        move || -> anyhow::Result<cua_driver_core::action_record::ActionTransport> {
+                            use cua_driver_core::action_record::ActionTransport;
+                            if delivery.is_foreground() {
+                                crate::input::with_x11_foreground(xid, 80, || {
+                                    let (sx, sy) = element_screen_center_exact_with_refetch(
+                                        pid,
+                                        idx,
+                                        Some(xid),
+                                        exact_identity,
+                                        refetch_ctx.as_ref(),
+                                    )?;
+                                    crate::input::send_click_xtest_desktop(
+                                        sx.round() as i32,
+                                        sy.round() as i32,
+                                        1,
+                                        2,
+                                    )
+                                })?;
+                                return Ok(ActionTransport::LinuxXTest);
+                            }
+                            x11_pixel_click_no_focus_steal(&cursor_id_for_task, xid, lxi, lyi, 1, 2)
+                        },
+                    )
                     .await;
                     match click_result {
-                        Ok(Ok(())) => {
+                        Ok(Ok(transport)) => {
+                            use cua_driver_core::action_record::{
+                                ActionEffect, ActionTransport, ActualDelivery, RequestedDelivery,
+                            };
+                            let record = if transport == ActionTransport::LinuxXTest {
+                                desktop_hid_action_record()
+                            } else {
+                                linux_action_record(
+                                    ActionEffect::Unverifiable,
+                                    transport,
+                                    RequestedDelivery::Background,
+                                    ActualDelivery::Background,
+                                    None,
+                                )
+                            };
                             ToolResult::text(format!("✅ Double-clicked element [{idx}]."))
+                                .with_action_record(record)
                         }
                         Ok(Err(e)) => linux_input_error(e),
                         Err(e) => ToolResult::error(format!("Task error: {e}")),
                     }
                 }
-                Ok(Err(e)) => ToolResult::error(format!("AT-SPI bounds failed: {e}")),
+                Ok(Err(e)) => linux_input_error(e),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
         }
@@ -5165,27 +6561,26 @@ impl Tool for DoubleClickTool {
         }
         let (xi, yi) = (x as i32, y as i32);
         let cursor_id_for_task = cursor_id.clone();
-        let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            if delivery.is_foreground() {
-                return crate::input::with_x11_foreground(xid, 80, || {
-                    // Real XTest double-click at the screen point — synthetic
-                    // XSendEvent button events are dropped by GTK/Qt and the MPX
-                    // uinput path needs /dev/uinput (absent on Xvfb/Xtigervnc), so
-                    // neither lands. Mirrors the single-click foreground path.
-                    if let Ok((sx, sy)) = window_local_to_screen(xid, xi as f64, yi as f64) {
-                        crate::input::send_click_xtest_desktop(
-                            sx.round() as i32,
-                            sy.round() as i32,
-                            1,
-                            2,
-                        )?;
-                        return Ok(());
-                    }
-                    x11_pixel_click_no_focus_steal(&cursor_id_for_task, xid, xi, yi, 1, 2)
-                });
-            }
-            x11_pixel_click_no_focus_steal(&cursor_id_for_task, xid, xi, yi, 1, 2)
-        })
+        let result = tokio::task::spawn_blocking(
+            move || -> anyhow::Result<cua_driver_core::action_record::ActionTransport> {
+                use cua_driver_core::action_record::ActionTransport;
+                if delivery.is_foreground() {
+                    return crate::input::with_x11_foreground(xid, 80, || {
+                        if let Ok((sx, sy)) = window_local_to_screen(xid, xi as f64, yi as f64) {
+                            crate::input::send_click_xtest_desktop(
+                                sx.round() as i32,
+                                sy.round() as i32,
+                                1,
+                                2,
+                            )?;
+                            return Ok(ActionTransport::LinuxXTest);
+                        }
+                        x11_pixel_click_no_focus_steal(&cursor_id_for_task, xid, xi, yi, 1, 2)
+                    });
+                }
+                x11_pixel_click_no_focus_steal(&cursor_id_for_task, xid, xi, yi, 1, 2)
+            },
+        )
         .await;
         let mode_label = if delivery.is_foreground() {
             "foreground"
@@ -5193,10 +6588,31 @@ impl Tool for DoubleClickTool {
             "background"
         };
         match result {
-            Ok(Ok(())) => ToolResult::text(format!(
-                "✅ Double-clicked at ({x:.1}, {y:.1}) (delivery_mode={mode_label})."
-            ))
-            .with_structured(json!({ "verified": false, "delivery_mode": mode_label })),
+            Ok(Ok(transport)) => {
+                use cua_driver_core::action_record::{
+                    ActionEffect, ActionTransport, ActualDelivery, RequestedDelivery,
+                };
+                let record = if transport == ActionTransport::LinuxXTest {
+                    desktop_hid_action_record()
+                } else {
+                    let req = if delivery.is_foreground() {
+                        RequestedDelivery::Foreground
+                    } else {
+                        RequestedDelivery::Background
+                    };
+                    let actual = if delivery.is_foreground() {
+                        ActualDelivery::Foreground
+                    } else {
+                        ActualDelivery::Background
+                    };
+                    linux_action_record(ActionEffect::Unverifiable, transport, req, actual, None)
+                };
+                ToolResult::text(format!(
+                    "✅ Double-clicked at ({x:.1}, {y:.1}) (delivery_mode={mode_label})."
+                ))
+                .with_structured(json!({ "verified": false, "delivery_mode": mode_label }))
+                .with_action_record(record)
+            }
             Ok(Err(e)) => linux_input_error(e),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
@@ -5296,16 +6712,31 @@ impl Tool for RightClickTool {
                 },
                 None => None,
             };
+            let refetch_ctx = xid_hint.map(|x| element_cache.refetch_context(pid, x, idx));
             let identity_for_bounds = exact_identity.clone();
+            let refetch_for_bounds = refetch_ctx.clone();
             let result = tokio::task::spawn_blocking(move || -> anyhow::Result<(u64, f64, f64)> {
-                resolve_element_local_coords_exact(pid, idx, xid_hint, identity_for_bounds)
+                resolve_element_local_coords_exact_with_refetch(
+                    pid,
+                    idx,
+                    xid_hint,
+                    identity_for_bounds,
+                    refetch_for_bounds.as_ref(),
+                )
             })
             .await;
             return match result {
                 Ok(Ok((xid, lx, ly))) => {
                     let identity_for_overlay = exact_identity.clone();
+                    let refetch_for_overlay = refetch_ctx.clone();
                     if let Ok(Ok((sx, sy))) = tokio::task::spawn_blocking(move || {
-                        element_screen_center_exact(pid, idx, Some(xid), identity_for_overlay)
+                        element_screen_center_exact_with_refetch(
+                            pid,
+                            idx,
+                            Some(xid),
+                            identity_for_overlay,
+                            refetch_for_overlay.as_ref(),
+                        )
                     })
                     .await
                     {
@@ -5323,35 +6754,55 @@ impl Tool for RightClickTool {
                     let lyi = ly as i32;
 
                     let cursor_id_for_task = cursor_id.clone();
-                    let click_result = tokio::task::spawn_blocking(move || {
-                        if delivery.is_foreground() {
-                            return crate::input::with_x11_foreground(xid, 80, || {
-                                let (sx, sy) = element_screen_center_exact(
-                                    pid,
-                                    idx,
-                                    Some(xid),
-                                    exact_identity,
-                                )?;
-                                crate::input::send_click_xtest_desktop(
-                                    sx.round() as i32,
-                                    sy.round() as i32,
-                                    3,
-                                    1,
-                                )
-                            });
-                        }
-                        x11_pixel_click_no_focus_steal(&cursor_id_for_task, xid, lxi, lyi, 3, 1)
-                    })
+                    let click_result = tokio::task::spawn_blocking(
+                        move || -> anyhow::Result<cua_driver_core::action_record::ActionTransport> {
+                            use cua_driver_core::action_record::ActionTransport;
+                            if delivery.is_foreground() {
+                                crate::input::with_x11_foreground(xid, 80, || {
+                                    let (sx, sy) = element_screen_center_exact_with_refetch(
+                                        pid,
+                                        idx,
+                                        Some(xid),
+                                        exact_identity,
+                                        refetch_ctx.as_ref(),
+                                    )?;
+                                    crate::input::send_click_xtest_desktop(
+                                        sx.round() as i32,
+                                        sy.round() as i32,
+                                        3,
+                                        1,
+                                    )
+                                })?;
+                                return Ok(ActionTransport::LinuxXTest);
+                            }
+                            x11_pixel_click_no_focus_steal(&cursor_id_for_task, xid, lxi, lyi, 3, 1)
+                        },
+                    )
                     .await;
                     match click_result {
-                        Ok(Ok(())) => {
+                        Ok(Ok(transport)) => {
+                            use cua_driver_core::action_record::{
+                                ActionEffect, ActionTransport, ActualDelivery, RequestedDelivery,
+                            };
+                            let record = if transport == ActionTransport::LinuxXTest {
+                                desktop_hid_action_record()
+                            } else {
+                                linux_action_record(
+                                    ActionEffect::Unverifiable,
+                                    transport,
+                                    RequestedDelivery::Background,
+                                    ActualDelivery::Background,
+                                    None,
+                                )
+                            };
                             ToolResult::text(format!("✅ Right-clicked element [{idx}]."))
+                                .with_action_record(record)
                         }
                         Ok(Err(e)) => linux_input_error(e),
                         Err(e) => ToolResult::error(format!("Task error: {e}")),
                     }
                 }
-                Ok(Err(e)) => ToolResult::error(format!("AT-SPI bounds failed: {e}")),
+                Ok(Err(e)) => linux_input_error(e),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
         }
@@ -5398,26 +6849,26 @@ impl Tool for RightClickTool {
         }
         let (xi, yi) = (x as i32, y as i32);
         let cursor_id_for_task = cursor_id.clone();
-        let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            if delivery.is_foreground() {
-                return crate::input::with_x11_foreground(xid, 80, || {
-                    // Real XTest right-click at the screen point (synthetic
-                    // XSendEvent is dropped by GTK/Qt; MPX needs /dev/uinput).
-                    // Mirrors the single-click foreground path.
-                    if let Ok((sx, sy)) = window_local_to_screen(xid, xi as f64, yi as f64) {
-                        crate::input::send_click_xtest_desktop(
-                            sx.round() as i32,
-                            sy.round() as i32,
-                            3,
-                            1,
-                        )?;
-                        return Ok(());
-                    }
-                    x11_pixel_click_no_focus_steal(&cursor_id_for_task, xid, xi, yi, 3, 1)
-                });
-            }
-            x11_pixel_click_no_focus_steal(&cursor_id_for_task, xid, xi, yi, 3, 1)
-        })
+        let result = tokio::task::spawn_blocking(
+            move || -> anyhow::Result<cua_driver_core::action_record::ActionTransport> {
+                use cua_driver_core::action_record::ActionTransport;
+                if delivery.is_foreground() {
+                    return crate::input::with_x11_foreground(xid, 80, || {
+                        if let Ok((sx, sy)) = window_local_to_screen(xid, xi as f64, yi as f64) {
+                            crate::input::send_click_xtest_desktop(
+                                sx.round() as i32,
+                                sy.round() as i32,
+                                3,
+                                1,
+                            )?;
+                            return Ok(ActionTransport::LinuxXTest);
+                        }
+                        x11_pixel_click_no_focus_steal(&cursor_id_for_task, xid, xi, yi, 3, 1)
+                    });
+                }
+                x11_pixel_click_no_focus_steal(&cursor_id_for_task, xid, xi, yi, 3, 1)
+            },
+        )
         .await;
         let mode_label = if delivery.is_foreground() {
             "foreground"
@@ -5425,10 +6876,31 @@ impl Tool for RightClickTool {
             "background"
         };
         match result {
-            Ok(Ok(())) => ToolResult::text(format!(
-                "✅ Right-clicked at ({x:.1}, {y:.1}) (delivery_mode={mode_label})."
-            ))
-            .with_structured(json!({ "verified": false, "delivery_mode": mode_label })),
+            Ok(Ok(transport)) => {
+                use cua_driver_core::action_record::{
+                    ActionEffect, ActionTransport, ActualDelivery, RequestedDelivery,
+                };
+                let record = if transport == ActionTransport::LinuxXTest {
+                    desktop_hid_action_record()
+                } else {
+                    let req = if delivery.is_foreground() {
+                        RequestedDelivery::Foreground
+                    } else {
+                        RequestedDelivery::Background
+                    };
+                    let actual = if delivery.is_foreground() {
+                        ActualDelivery::Foreground
+                    } else {
+                        ActualDelivery::Background
+                    };
+                    linux_action_record(ActionEffect::Unverifiable, transport, req, actual, None)
+                };
+                ToolResult::text(format!(
+                    "✅ Right-clicked at ({x:.1}, {y:.1}) (delivery_mode={mode_label})."
+                ))
+                .with_structured(json!({ "verified": false, "delivery_mode": mode_label }))
+                .with_action_record(record)
+            }
             Ok(Err(e)) => linux_input_error(e),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
@@ -5519,10 +6991,12 @@ impl Tool for DragTool {
                     .update_position(&cursor_id, to_x, to_y);
             }
             return match result {
-                Ok(Ok(())) => ToolResult::text("Dragged on the desktop.").with_structured(
-                    json!({"scope":"desktop","path":path,"effect":"unverifiable"}),
-                ),
-                Ok(Err(error)) => ToolResult::error(error.to_string()),
+                Ok(Ok(())) => ToolResult::text("Dragged on the desktop.")
+                    .with_structured(
+                        json!({"scope":"desktop","path":path,"effect":"unverifiable"}),
+                    )
+                    .with_action_record(desktop_hid_action_record()),
+                Ok(Err(error)) => linux_input_error(error),
                 Err(error) => ToolResult::error(format!("Task error: {error}")),
             };
         }
@@ -5647,7 +7121,17 @@ impl Tool for DragTool {
             .await;
             return match result {
                 Ok(Ok(_)) => {
+                    use cua_driver_core::action_record::{
+                        ActionEffect, ActionTransport, ActualDelivery, RequestedDelivery,
+                    };
                     ToolResult::text("Sent virtual-pointer drag; observe before retrying.")
+                        .with_action_record(linux_action_record(
+                            ActionEffect::Unverifiable,
+                            ActionTransport::LinuxUinput,
+                            RequestedDelivery::Background,
+                            ActualDelivery::Background,
+                            None,
+                        ))
                 }
                 Ok(Err(error)) => linux_input_error(error),
                 Err(error) => ToolResult::error(error.to_string()),
@@ -5663,7 +7147,7 @@ impl Tool for DragTool {
             .await;
             let ((screen_from_x, screen_from_y), (screen_to_x, screen_to_y)) = match screen_points {
                 Ok(Ok(points)) => points,
-                Ok(Err(e)) => return ToolResult::error(e.to_string()),
+                Ok(Err(e)) => return linux_input_error(e),
                 Err(e) => return ToolResult::error(format!("Task error: {e}")),
             };
             let drag_result = tokio::task::spawn_blocking(move || {
@@ -5706,8 +7190,9 @@ impl Tool for DragTool {
                     "path": "x11_xtest_fg",
                     "verified": false,
                     "delivery_mode": "foreground"
-                })),
-                Ok(Err(e)) => ToolResult::error(e.to_string()),
+                }))
+                .with_action_record(desktop_hid_action_record()),
+                Ok(Err(e)) => linux_input_error(e),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
         }
@@ -5812,12 +7297,24 @@ impl Tool for DragTool {
         }
 
         match result {
-            Ok(()) => ToolResult::text(format!(
-                "✅ Posted drag ({button_str}) to pid {pid} \
-                 from ({from_x:.0}, {from_y:.0}) → ({to_x:.0}, {to_y:.0}) \
-                 in {duration_ms}ms / {steps} steps."
-            )),
-            Err(e) => ToolResult::error(e.to_string()),
+            Ok(()) => {
+                use cua_driver_core::action_record::{
+                    ActionEffect, ActionTransport, ActualDelivery, RequestedDelivery,
+                };
+                ToolResult::text(format!(
+                    "✅ Posted drag ({button_str}) to pid {pid} \
+                     from ({from_x:.0}, {from_y:.0}) → ({to_x:.0}, {to_y:.0}) \
+                     in {duration_ms}ms / {steps} steps."
+                ))
+                .with_action_record(linux_action_record(
+                    ActionEffect::Unverifiable,
+                    ActionTransport::LinuxXSendEvent,
+                    RequestedDelivery::Background,
+                    ActualDelivery::Background,
+                    None,
+                ))
+            }
+            Err(e) => linux_input_error(e),
         }
     }
 }
@@ -7402,24 +8899,32 @@ impl Tool for ZoomTool {
             Err(e) => return e,
         };
         let pid = args.opt_u64("pid").map(|v| v as u32);
-        let x1 = match args.opt_f64("x1") {
+        let mut x1 = match args.opt_f64("x1") {
             Some(v) => v,
             None => return ToolResult::error("Missing x1"),
         };
-        let y1 = match args.opt_f64("y1") {
+        let mut y1 = match args.opt_f64("y1") {
             Some(v) => v,
             None => return ToolResult::error("Missing y1"),
         };
-        let x2 = match args.opt_f64("x2") {
+        let mut x2 = match args.opt_f64("x2") {
             Some(v) => v,
             None => return ToolResult::error("Missing x2"),
         };
-        let y2 = match args.opt_f64("y2") {
+        let mut y2 = match args.opt_f64("y2") {
             Some(v) => v,
             None => return ToolResult::error("Missing y2"),
         };
         if x2 <= x1 || y2 <= y1 {
             return ToolResult::error("x2 must be > x1 and y2 must be > y1");
+        }
+        if let Some(p) = pid {
+            if let Some(ratio) = self.state.resize_registry.ratio(p, xid) {
+                x1 *= ratio;
+                y1 *= ratio;
+                x2 *= ratio;
+                y2 *= ratio;
+            }
         }
 
         let state = self.state.clone();
@@ -8217,6 +9722,24 @@ pub fn build_registry_with_provider(
     register_native_tool(
         &mut r,
         pid_window_guarded(
+            PasteTool {
+                _state: state.clone(),
+            },
+            &pid_window_candidates,
+        ),
+    );
+    register_native_tool(
+        &mut r,
+        pid_window_guarded(
+            SelectTextTool {
+                _state: state.clone(),
+            },
+            &pid_window_candidates,
+        ),
+    );
+    register_native_tool(
+        &mut r,
+        pid_window_guarded(
             PerformSecondaryActionTool {
                 _state: state.clone(),
             },
@@ -8227,7 +9750,7 @@ pub fn build_registry_with_provider(
         &mut r,
         pid_window_guarded(
             ScrollTool {
-                _state: state.clone(),
+                state: state.clone(),
             },
             &pid_window_candidates,
         ),
@@ -8405,6 +9928,7 @@ mod pid_window_target_tests {
             app_name: "editor".into(),
             title: format!("Document {xid}"),
             is_on_screen: true,
+            minimized: false,
             z_index: Some(1),
             x: 0,
             y: 0,
@@ -8459,12 +9983,14 @@ mod app_discovery_tests {
                 name: "Browser".into(),
                 bundle_id: "browser".into(),
                 launch_path: "/usr/bin/browser".into(),
+                startup_wm_class: None,
                 last_used: None,
             },
             InstalledApp {
                 name: "Calculator".into(),
                 bundle_id: "calc".into(),
                 launch_path: "/usr/bin/calc".into(),
+                startup_wm_class: None,
                 last_used: None,
             },
         ];
@@ -8474,6 +10000,7 @@ mod app_discovery_tests {
             app_name: "App".into(),
             title: format!("Window {xid}"),
             is_on_screen: visible,
+            minimized: false,
             z_index: Some(0),
             x: 0,
             y: 0,
@@ -8511,5 +10038,255 @@ mod app_discovery_tests {
         assert!(message.contains("DISPLAY"));
         assert!(message.contains("MCP server environment"));
         assert!(message.contains("restart"));
+    }
+
+    #[test]
+    fn app_records_sets_active_matches_startup_wm_class_and_folds_multi_pid_apps() {
+        let procs = vec![
+            ProcessInfo {
+                pid: 100,
+                name: "soffice.bin".into(),
+                cmdline: "/usr/lib/libreoffice/program/soffice.bin --writer".into(),
+            },
+            ProcessInfo {
+                pid: 200,
+                name: "chrome".into(),
+                cmdline: "/opt/google/chrome/chrome".into(),
+            },
+            ProcessInfo {
+                pid: 201,
+                name: "chrome".into(),
+                cmdline: "/opt/google/chrome/chrome".into(),
+            },
+        ];
+        let installed = vec![
+            InstalledApp {
+                name: "LibreOffice Writer".into(),
+                bundle_id: "libreoffice-writer".into(),
+                launch_path: "/usr/bin/libreoffice --writer".into(),
+                startup_wm_class: Some("libreoffice-writer".into()),
+                last_used: None,
+            },
+            InstalledApp {
+                name: "Google Chrome".into(),
+                bundle_id: "google-chrome".into(),
+                launch_path: "/usr/bin/google-chrome-stable".into(),
+                startup_wm_class: Some("Google-chrome".into()),
+                last_used: None,
+            },
+        ];
+        let windows = vec![
+            WindowInfo {
+                xid: 1,
+                pid: Some(100),
+                app_name: "libreoffice-writer".into(),
+                title: "Document 1".into(),
+                is_on_screen: true,
+                minimized: false,
+                z_index: Some(1),
+                x: 0,
+                y: 0,
+                width: 900,
+                height: 700,
+            },
+            // Helper chrome PID: smaller/minimized window.
+            WindowInfo {
+                xid: 2,
+                pid: Some(200),
+                app_name: "Google-chrome".into(),
+                title: "".into(),
+                is_on_screen: false,
+                minimized: true,
+                z_index: Some(0),
+                x: 0,
+                y: 0,
+                width: 200,
+                height: 200,
+            },
+            // Primary chrome PID: active, visible, titled, larger area.
+            WindowInfo {
+                xid: 3,
+                pid: Some(201),
+                app_name: "Google-chrome".into(),
+                title: "New Tab - Google Chrome".into(),
+                is_on_screen: true,
+                minimized: false,
+                z_index: Some(2),
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 800,
+            },
+        ];
+
+        let apps = app_records_with_active(&procs, &installed, &windows, true, Some(201));
+        assert_eq!(apps.len(), 2, "multi-PID chrome must fold into one entry");
+
+        let writer = apps
+            .iter()
+            .find(|a| a["bundle_id"] == "libreoffice-writer")
+            .expect("StartupWMClass fallback must match soffice.bin to libreoffice-writer");
+        assert_eq!(writer["pid"], 100);
+        assert_eq!(writer["active"], false);
+        assert_eq!(writer["running"], true);
+
+        let chrome = apps
+            .iter()
+            .find(|a| a["bundle_id"] == "google-chrome")
+            .expect("StartupWMClass fallback must match chrome to google-chrome");
+        assert_eq!(chrome["pid"], 201, "must keep highest-ranked primary PID");
+        assert_eq!(chrome["active"], true);
+        assert_eq!(chrome["running"], true);
+    }
+
+    #[test]
+    fn match_launched_windows_resolves_wrapper_by_wm_class() {
+        let windows = vec![WindowInfo {
+            xid: 99,
+            pid: Some(555),
+            app_name: "libreoffice-writer".into(),
+            title: "Untitled 1".into(),
+            is_on_screen: true,
+            minimized: false,
+            z_index: Some(1),
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        }];
+        let hints = vec!["libreoffice".to_owned(), "libreoffice-writer".to_owned()];
+        let (pid, matched) =
+            match_launched_windows(123, &hints, &windows).expect("should match via WM_CLASS");
+        assert_eq!(pid, 555);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].xid, 99);
+    }
+
+    #[test]
+    fn linux_input_error_maps_stale_occlusion_grab_and_bounds() {
+        let stale = linux_input_error(crate::atspi::StaleAtspiElement("gone".into()).into());
+        assert_eq!(stale.is_error, Some(true));
+        let s = stale.structured_content.unwrap();
+        assert_eq!(s["code"], "stale_element_token");
+        assert_eq!(s["sent"], false);
+
+        let occ = linux_input_error(
+            crate::input::TargetOccluded {
+                target_window: 1,
+                covering_window: 2,
+                covering_title: "Cover".into(),
+                covering_pid: Some(9),
+                x: 10,
+                y: 20,
+            }
+            .into(),
+        );
+        let o = occ.structured_content.unwrap();
+        assert_eq!(o["code"], "background_occluded");
+        assert_eq!(o["sent"], false);
+
+        let grab = linux_input_error(
+            crate::input::PopupKeyboardGrab {
+                pid: 42,
+                popup: crate::input::PopupWindow::default(),
+                focus_owner: Some(7),
+            }
+            .into(),
+        );
+        let g = grab.structured_content.unwrap();
+        assert_eq!(g["code"], "background_unavailable");
+        assert_eq!(g["sent"], false);
+
+        let oob = linux_input_error(
+            crate::input::PointOutsideWindow {
+                target_window: 1,
+                screen_x: 9999,
+                screen_y: 9999,
+                window_x: 9999,
+                window_y: 9999,
+                bounds: (0, 0, 100, 100),
+            }
+            .into(),
+        );
+        let b = oob.structured_content.unwrap();
+        assert_eq!(b["code"], "invalid_arguments");
+        assert_eq!(b["sent"], false);
+
+        let uinput = linux_input_error(crate::input::uinput_unavailable("no device"));
+        let u = uinput.structured_content.unwrap();
+        assert_eq!(u["code"], crate::input::UINPUT_UNAVAILABLE_CODE);
+        assert_eq!(u["sent"], false);
+
+        let not_vis = linux_input_error(
+            ElementNotVisible("element has no visible area inside the target window".into()).into(),
+        );
+        let nv = not_vis.structured_content.unwrap();
+        assert_eq!(nv["code"], "element_not_visible");
+        assert_eq!(nv["sent"], false);
+        assert_eq!(nv["delivery"], "not_delivered");
+    }
+
+    #[test]
+    fn wheel_reveal_plan_targets_element_pane_and_handles_all_directions() {
+        let win = (100, 50, 1000, 600);
+        // Element below the left sidebar -> scroll down at sidebar X, window center Y.
+        assert_eq!(wheel_reveal_plan((150, 720, 80, 30), win), Some(("down", 190, 350)));
+        // Element above the right pane -> scroll up at right pane X, window center Y.
+        assert_eq!(wheel_reveal_plan((900, 10, 60, 20), win), Some(("up", 930, 350)));
+        // Element off to the right -> scroll right at window center X, element Y.
+        assert_eq!(wheel_reveal_plan((1200, 200, 40, 20), win), Some(("right", 600, 210)));
+        // Element off to the left -> scroll left.
+        assert_eq!(wheel_reveal_plan((20, 200, 40, 20), win), Some(("left", 600, 210)));
+        // Element inside window -> None.
+        assert_eq!(wheel_reveal_plan((300, 200, 80, 30), win), None);
+        // Zero-sized element -> None.
+        assert_eq!(wheel_reveal_plan((300, 900, 0, 0), win), None);
+    }
+
+    #[test]
+    fn desktop_hid_action_record_uses_linux_xtest_foreground() {
+        use cua_driver_core::action_record::{
+            ActionEffect, ActionTransport, ActualDelivery, RequestedDelivery,
+        };
+        let record = desktop_hid_action_record();
+        assert_eq!(record.transport, ActionTransport::LinuxXTest);
+        assert_eq!(record.requested_delivery, RequestedDelivery::NotApplicable);
+        assert_eq!(record.actual_delivery, Some(ActualDelivery::Foreground));
+        assert_eq!(record.effect, ActionEffect::Unverifiable);
+        assert!(record.evidence.is_empty());
+        assert!(record.validate().is_ok());
+    }
+
+    #[test]
+    fn scroll_ticks_honors_page_granularity() {
+        assert_eq!(scroll_ticks("line", 3), 3);
+        assert_eq!(scroll_ticks("page", 1), 8);
+        assert_eq!(scroll_ticks("page", 3), 24);
+        assert_eq!(scroll_ticks("page", 50), 80);
+    }
+
+    #[test]
+    fn paste_select_text_and_set_value_schemas_are_wired() {
+        let state = ToolState::new();
+        let sv = SetValueTool {
+            _state: state.clone(),
+        };
+        assert!(sv.def().input_schema["properties"]
+            .get("delivery_mode")
+            .is_some());
+
+        let paste = PasteTool {
+            _state: state.clone(),
+        };
+        assert_eq!(paste.def().name, "paste");
+        assert!(paste.def().input_schema["properties"].get("text").is_some());
+        assert!(paste.def().input_schema["properties"].get("pid").is_some());
+
+        let select = SelectTextTool { _state: state };
+        assert_eq!(select.def().name, "select_text");
+        assert!(select.def().input_schema["properties"].get("text").is_some());
+        assert!(select.def().input_schema["properties"]
+            .get("element_token")
+            .is_some());
     }
 }
