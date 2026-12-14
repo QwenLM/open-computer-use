@@ -26,13 +26,13 @@ describe('CUA SDK release workflow', () => {
   it('never publishes a manual dry run, including one dispatched on a native tag', () => {
     const release = parse(workflow);
     const cases = [
-      ['push', 'refs/tags/cua-driver-rs-v0.32.0', undefined, true],
+      ['push', 'refs/tags/cua-driver-rs-v0.33.0', undefined, true],
       ['push', 'refs/heads/main', undefined, false],
-      ['push', 'refs/tags/other-v0.32.0', undefined, false],
+      ['push', 'refs/tags/other-v0.33.0', undefined, false],
       ['workflow_dispatch', 'refs/heads/main', true, false],
-      ['workflow_dispatch', 'refs/tags/cua-driver-rs-v0.32.0', true, false],
+      ['workflow_dispatch', 'refs/tags/cua-driver-rs-v0.33.0', true, false],
       ['workflow_dispatch', 'refs/heads/main', false, true],
-      ['pull_request', 'refs/tags/cua-driver-rs-v0.32.0', false, false],
+      ['pull_request', 'refs/tags/cua-driver-rs-v0.33.0', false, false],
     ];
     for (const name of [
       'release',
@@ -133,6 +133,15 @@ describe('CUA SDK release workflow', () => {
     expect(workflow).toContain(
       '"${{ inputs.dry_run }}" != "true" && "${{ inputs.notarize }}" != "true"',
     );
+  });
+
+  it('checks the Node runtime install name in both macOS slices', () => {
+    const mac = parse(workflow).jobs['build-macos'];
+    const check = mac.steps.find((step) =>
+      step.run?.includes('otool -arch "$arch" -D release/universal/cua_driver_node_runtime.node'),
+    );
+    expect(check?.run).toContain('for arch in arm64 x86_64; do');
+    expect(check?.run).toContain("'@rpath/cua_driver_node_runtime.node'");
   });
 
   it('requires Gatekeeper to accept the notarized app', () => {

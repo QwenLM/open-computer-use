@@ -21,7 +21,7 @@ on:
       version:
         description: 'Version to release (without v prefix)'
         required: true
-        default: '0.32.0'
+        default: '0.33.0'
       notarize:
         description:
           'Codesign + notarize the macOS artifacts (false to skip during
@@ -501,6 +501,10 @@ jobs:
           lipo -info release/universal/cua-cursor-theme
           lipo -info release/universal/libcua_driver_sdk.dylib
           lipo -info release/universal/cua_driver_node_runtime.node
+          for arch in arm64 x86_64; do
+            test "$(otool -arch "$arch" -D release/universal/cua_driver_node_runtime.node | tail -n 1)" = \
+              '@rpath/cua_driver_node_runtime.node'
+          done
           test "$(otool -D release/universal/libcua_driver_sdk.dylib | tail -n 1)" = \
             '@rpath/libcua_driver_sdk.dylib'
           otool -l release/universal/libcua_driver_sdk.dylib | \
