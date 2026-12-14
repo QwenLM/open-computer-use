@@ -223,12 +223,21 @@ fn role_supports_value_addressing(role: &str) -> bool {
         role,
         "AXTextField"
             | "AXTextArea"
+            | "AXSearchField"
+            | "AXDateField"
+            | "AXIncrementor"
             | "AXComboBox"
             | "AXSlider"
             | "AXStepper"
             | "AXCheckBox"
             | "AXRadioButton"
     )
+}
+
+// Only an explicit unsupported attribute makes the settable probe redundant.
+// Empty values, a missing batch and transient AX errors are not evidence.
+fn needs_settable_probe(slot: Option<&BatchSlot<bool>>) -> bool {
+    !slot.is_some_and(|slot| slot.error == Some(kAXErrorAttributeUnsupported))
 }
 
 fn is_addressable(actions_present: bool, value_settable: bool, enabled: Option<bool>) -> bool {
@@ -242,8 +251,7 @@ fn is_addressable(actions_present: bool, value_settable: bool, enabled: Option<b
 /// `[id]` lines. Keeps window roots and closed-submenu disabled `AXMenuItem`s
 /// excluded.
 fn promote_projected_app_nodes(nodes: &mut [AXNode], mut retain_ptr: impl FnMut(usize)) {
-    let mut old_to_new: std::collections::HashMap<usize, usize> =
-        std::collections::HashMap::new();
+    let mut old_to_new: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
     let mut next_index = 0usize;
     for node in nodes.iter_mut() {
         if let Some(old_idx) = node.element_index {
@@ -888,7 +896,21 @@ unsafe fn walk_element_contents(
         ),
         None => (
             copy_string_attr_with_status(element, "AXRole"),
-            None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
         ),
     };
     if role_read.complete
@@ -1118,6 +1140,7 @@ unsafe fn walk_element_contents(
     } else {
         None
     };
+    let probe_focus = needs_settable_probe(batch_focused.as_ref());
     let focused = if mode != WalkMode::Legacy {
         let read = match batch_focused {
             Some(slot) => slot.into_copied("AXFocused"),
@@ -1128,7 +1151,7 @@ unsafe fn walk_element_contents(
     } else {
         None
     };
-    let selectable = if mode != WalkMode::Legacy {
+    let selectable = if mode != WalkMode::Legacy && needs_settable_probe(batch_selected.as_ref()) {
         let selection = is_attribute_settable_with_status(element, "AXSelected");
         *complete &= selection.complete;
         selection.value == Some(true)
@@ -1151,15 +1174,16 @@ unsafe fn walk_element_contents(
     // label, or selection semantics. Avoid promoting them to addressable nodes
     // unless currently focused so project_app_nodes can deduplicate/collapse cleanly.
     let suppress_ambient_focusable = is_empty_layout_container
-        || (in_web_content
-            && matches!(role.as_str(), "AXStaticText" | "AXHeading" | "AXImage"));
+        || (in_web_content && matches!(role.as_str(), "AXStaticText" | "AXHeading" | "AXImage"));
     let focusable_or_selectable = if mode != WalkMode::Legacy
+        && !selectable
+        && probe_focus
         && actions.is_empty()
         && !(suppress_ambient_focusable && focused != Some(true))
     {
         let focus = is_attribute_settable_with_status(element, "AXFocused");
         *complete &= focus.complete;
-        focus.value == Some(true) || selectable
+        focus.value == Some(true)
     } else {
         selectable
     };
@@ -1755,6 +1779,22 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
+    fn only_unsupported_attributes_skip_writability_checks() {
+        let slot = |error| BatchSlot {
+            value: None,
+            error,
+            was_null: false,
+        };
+        assert!(!needs_settable_probe(Some(&slot(Some(
+            kAXErrorAttributeUnsupported
+        )))));
+        assert!(needs_settable_probe(Some(&slot(Some(kAXErrorNoValue)))));
+        assert!(needs_settable_probe(Some(&slot(Some(kAXErrorFailure)))));
+        assert!(needs_settable_probe(Some(&slot(None))));
+        assert!(needs_settable_probe(None));
+    }
+
+    #[test]
     fn writable_value_controls_are_addressable_without_actions() {
         assert!(is_addressable(false, true, Some(true)));
         assert!(is_addressable(true, false, None));
@@ -1764,6 +1804,9 @@ mod tests {
         for role in [
             "AXTextField",
             "AXTextArea",
+            "AXSearchField",
+            "AXDateField",
+            "AXIncrementor",
             "AXComboBox",
             "AXSlider",
             "AXStepper",

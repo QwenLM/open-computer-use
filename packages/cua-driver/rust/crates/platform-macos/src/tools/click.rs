@@ -261,7 +261,7 @@ fn preferred_click_action(actions: &[String]) -> Option<&'static str> {
 }
 
 fn is_editable_focus_role(role: &str) -> bool {
-    matches!(role, "AXComboBox" | "AXTextField")
+    matches!(role, "AXComboBox" | "AXTextField" | "AXSearchField")
 }
 
 const SELECTION_READBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
@@ -1516,13 +1516,11 @@ pub(super) async fn invoke_app_click(state: Arc<ToolState>, args: Value) -> Tool
         .await
         {
             Ok(actions) if actions.complete => actions.actions,
-            Ok(actions) if actions.stale => {
-                return ToolResult::computer_use_error(
-                    "element_stale",
-                    "app click element is no longer valid in the live UI; getAXState before clicking",
-                    false,
-                )
-            }
+            Ok(actions) if actions.stale => return ToolResult::computer_use_error(
+                "element_stale",
+                "app click element is no longer valid in the live UI; getAXState before clicking",
+                false,
+            ),
             Ok(_) => {
                 return ToolResult::error(
                     "click actions could not be read completely; getState before retrying",
@@ -1607,9 +1605,7 @@ pub(super) async fn invoke_app_click(state: Arc<ToolState>, args: Value) -> Tool
                 frame.bounds.height,
             ];
             let mut click_point = app_element_click_point(rect, bounds);
-            if click_point.is_none()
-                && actions.iter().any(|a| a == "AXScrollToVisible")
-            {
+            if click_point.is_none() && actions.iter().any(|a| a == "AXScrollToVisible") {
                 if let Some(pointer) = element_ptr {
                     if let Ok(Some(refreshed)) = tokio::task::spawn_blocking(move || unsafe {
                         let elem = pointer as AXUIElementRef;
@@ -2283,10 +2279,16 @@ mod tests {
     #[test]
     fn generic_text_areas_do_not_use_field_focus_shortcut() {
         assert!(!is_editable_focus_role("AXTextArea"));
-        for role in ["AXTextField", "AXComboBox"] {
+        for role in ["AXTextField", "AXComboBox", "AXSearchField"] {
             assert!(is_editable_focus_role(role));
         }
-        for role in ["AXStaticText", "AXButton", "AXWebArea"] {
+        for role in [
+            "AXStaticText",
+            "AXButton",
+            "AXWebArea",
+            "AXDateField",
+            "AXIncrementor",
+        ] {
             assert!(!is_editable_focus_role(role));
         }
     }

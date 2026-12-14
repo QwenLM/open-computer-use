@@ -39,6 +39,12 @@ pub fn is_process_live(pid: u32) -> bool {
 
 /// Return all running processes by reading /proc/<pid>/status.
 pub fn list_processes() -> Vec<ProcessInfo> {
+    list_processes_matching(|_| true)
+}
+
+/// Filter before opening status/cmdline, keeping the same process-only `/proc`
+/// enumeration (a direct `/proc/<id>` lookup would also accept thread IDs).
+pub(crate) fn list_processes_matching(include: impl Fn(u32) -> bool) -> Vec<ProcessInfo> {
     let mut result = Vec::new();
     let proc_dir = Path::new("/proc");
     let entries = match fs::read_dir(proc_dir) {
@@ -53,6 +59,9 @@ pub fn list_processes() -> Vec<ProcessInfo> {
             Ok(p) => p,
             Err(_) => continue, // Skip non-numeric entries.
         };
+        if !include(pid) {
+            continue;
+        }
 
         let status_path = proc_dir.join(&*pid_str).join("status");
         let status = match fs::read_to_string(&status_path) {
@@ -103,6 +112,21 @@ mod tests {
         assert!(!super::is_process_live_state("State:\tX (dead)"));
         assert!(!super::is_process_live_state("Name:\ttest\n"));
         assert!(!super::is_process_live_state("State:\t"));
+    }
+
+    #[test]
+    fn filtered_processes_preserve_live_process_metadata() {
+        let pid = std::process::id();
+        let selected = super::list_processes_matching(|id| id == pid);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].pid, pid);
+        let full = super::list_processes()
+            .into_iter()
+            .find(|p| p.pid == pid)
+            .unwrap();
+        assert_eq!(selected[0].name, full.name);
+        assert_eq!(selected[0].cmdline, full.cmdline);
+        assert!(super::list_processes_matching(|_| false).is_empty());
     }
 
     #[test]

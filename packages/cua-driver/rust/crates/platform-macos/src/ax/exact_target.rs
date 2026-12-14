@@ -119,6 +119,30 @@ unsafe fn element_window_id_before(
     direct_element_window_id(element).or(ancestor_candidate)
 }
 
+unsafe fn has_owner(element: AXUIElementRef, pid: i32) -> bool {
+    let mut owner = 0;
+    pid > 0 && AXUIElementGetPid(element, &mut owner) == kAXErrorSuccess && owner == pid
+}
+
+// A menu proof can only fill a missing window binding, never contradict a live
+// one. In particular an attached sheet is still its own exact target.
+fn addressed_ancestry(
+    same_owner: bool,
+    window_id: u32,
+    resolved: Option<u32>,
+    app_menu: impl FnOnce() -> bool,
+) -> ElementAncestry {
+    if !same_owner {
+        return ElementAncestry::Unproven;
+    }
+    match resolved {
+        Some(id) if id == window_id => ElementAncestry::ProvenDescendant,
+        Some(_) => ElementAncestry::OutsideTargetWindow,
+        None if app_menu() => ElementAncestry::ProvenAppMenu,
+        None => ElementAncestry::Unproven,
+    }
+}
+
 unsafe fn is_app_menu(
     element: AXUIElementRef,
     app: AXUIElementRef,
@@ -193,11 +217,18 @@ pub(crate) unsafe fn focused_element_in_window_before(
     let Some(element) = focused_element_of_pid(pid) else {
         return focused_text_descendant(pid, window_id, deadline);
     };
-    if element_window_id_before(element, deadline) == Some(window_id) {
-        // Some apps report an unfocused container above the actual text focus.
-        if copy_string_attr(element, "AXRole").as_deref() == Some("AXGroup")
-            && copy_bool_attr(element, "AXFocused") == Some(false)
-        {
+    if has_owner(element, pid)
+        && element_window_id_before(element, deadline) == Some(window_id)
+        && !deadline.is_some_and(|end| Instant::now() >= end)
+    {
+        // Only search inside the proven focused window. A non-editable web
+        // root or an unfocused group can stand in for its focused text field.
+        let container = match copy_string_attr(element, "AXRole").as_deref() {
+            Some("AXGroup") => copy_bool_attr(element, "AXFocused") == Some(false),
+            Some("AXWebArea" | "AXWindow") => copy_bool_attr(element, "AXEditable") != Some(true),
+            _ => false,
+        };
+        if container {
             CFRelease(element as CFTypeRef);
             return focused_text_descendant(pid, window_id, deadline);
         }
@@ -292,9 +323,10 @@ unsafe fn focused_text_descendant(
     let root = root?;
     let identity = AXIdentity::retained(root);
     CFRelease(root as CFTypeRef);
-    if ax_get_window_id(root) != Some(window_id) {
+    if !has_owner(root, pid) || ax_get_window_id(root) != Some(window_id) {
         return None;
     }
+    const MAX_FOCUS_SCAN_NODES: usize = 2048;
     let mut pending = vec![(identity, 0)];
     let mut visited = HashSet::new();
     let mut focused: Option<AXIdentity> = None;
@@ -302,7 +334,7 @@ unsafe fn focused_text_descendant(
         if !visited.insert(identity.clone()) {
             continue;
         }
-        if visited.len() > 256 || Instant::now() >= deadline {
+        if visited.len() > MAX_FOCUS_SCAN_NODES || Instant::now() >= deadline {
             return None;
         }
         let element = identity.as_ptr() as AXUIElementRef;
@@ -319,21 +351,22 @@ unsafe fn focused_text_descendant(
         if !focus.complete {
             return None;
         }
-        if focus.value == Some(true)
-            && matches!(
-                copy_string_attr(element, "AXRole").as_deref(),
-                Some("AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox")
-            )
-        {
-            // A window can contain remote helper containers. Only the final
-            // editable destination must belong to this process and window.
-            if owner != pid
-                || focused.is_some()
-                || element_window_id_before(element, Some(deadline)) != Some(window_id)
-            {
-                return None;
+        if focus.value == Some(true) {
+            let role = copy_string_attr(element, "AXRole")?;
+            if matches!(
+                role.as_str(),
+                "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox"
+            ) {
+                // A window can contain remote helper containers. Only the final
+                // editable destination must belong to this process and window.
+                if owner != pid
+                    || focused.is_some()
+                    || element_window_id_before(element, Some(deadline)) != Some(window_id)
+                {
+                    return None;
+                }
+                focused = Some(identity.clone());
             }
-            focused = Some(identity.clone());
         }
         let children = copy_children_with_status(element);
         let children_owned: Vec<_> = children
@@ -347,7 +380,7 @@ unsafe fn focused_text_descendant(
             .collect();
         if !children.complete
             || (depth >= MAX_ANCESTRY_DEPTH && !children_owned.is_empty())
-            || pending.len() + children_owned.len() + visited.len() > 256
+            || pending.len() + children_owned.len() + visited.len() > MAX_FOCUS_SCAN_NODES
         {
             return None;
         }
@@ -359,6 +392,7 @@ unsafe fn focused_text_descendant(
         || super::bindings::focused_window_id_of_pid(pid) != Some(window_id)
         || copy_bool_attr(element, "AXFocused") != Some(true)
         || element_window_id_before(element, Some(deadline)) != Some(window_id)
+        || Instant::now() >= deadline
     {
         return None;
     }
@@ -498,9 +532,9 @@ unsafe fn ax_window_records(
         .iter()
         .any(|record| record.window_id == target_window_id);
     let target_needs_sheet_link = records.len() > 1
-        && records
-            .iter()
-            .any(|record| record.window_id == target_window_id && record.attached_to_window_id.is_none());
+        && records.iter().any(|record| {
+            record.window_id == target_window_id && record.attached_to_window_id.is_none()
+        });
     if windows_read.complete && (target_missing || target_needs_sheet_link) {
         let (sheets, complete) = super::sheets::copy_attached_sheets(&windows);
         if complete {
@@ -623,13 +657,13 @@ pub fn gather_background_facts(
             let _ = AXUIElementSetMessagingTimeout(app, 1.0);
             let records = ax_window_records(app, pid, window_id);
             let app_hidden = copy_bool_attr(app, "AXHidden");
-            let element = element_ptr.map(|ptr| match element_window_id(ptr as AXUIElementRef) {
-                Some(id) if id == window_id => ElementAncestry::ProvenDescendant,
-                _ if is_app_menu(ptr as AXUIElementRef, app, pid, window_id) => {
-                    ElementAncestry::ProvenAppMenu
-                }
-                Some(_) => ElementAncestry::OutsideTargetWindow,
-                None => ElementAncestry::Unproven,
+            let element = element_ptr.map(|ptr| {
+                let element = ptr as AXUIElementRef;
+                let same_owner = has_owner(element, pid);
+                let resolved = same_owner.then(|| element_window_id(element)).flatten();
+                addressed_ancestry(same_owner, window_id, resolved, || {
+                    is_app_menu(element, app, pid, window_id)
+                })
             });
             CFRelease(app as CFTypeRef);
             (records, app_hidden, element)
@@ -646,13 +680,23 @@ pub fn gather_background_facts(
         &records,
     );
 
+    // `decide_background_input` only consults `keyboard_focus_matches_target`
+    // when same-pid sibling windows compete for process-scoped keyboard input.
+    // Skipping the AX focus probe when there are zero competing destinations
+    // avoids redundant cross-process AX walks on single-window Electron/web apps.
+    let keyboard_focus_matches_target = if competing_keyboard_destinations > 0 {
+        keyboard_focus_matches_target(pid, window_id)
+    } else {
+        false
+    };
+
     BackgroundTargetFacts {
         window_server,
         ax_window_present: target.is_some(),
         target_minimized: target.and_then(|record| record.minimized),
         app_hidden,
         competing_keyboard_destinations,
-        keyboard_focus_matches_target: keyboard_focus_matches_target(pid, window_id),
+        keyboard_focus_matches_target,
         element: element.unwrap_or(ElementAncestry::NotAddressed),
     }
 }
@@ -660,6 +704,27 @@ pub fn gather_background_facts(
 #[cfg(test)]
 mod tests {
     use super::{attached_sheet_record, count_competing_keyboard_destinations, AxWindowRecord};
+
+    #[test]
+    fn menu_proof_never_overrides_a_foreign_owner_or_sibling_window() {
+        use super::{addressed_ancestry, ElementAncestry::*};
+        let unexpected = || panic!("menu fallback is not permitted");
+        assert_eq!(
+            addressed_ancestry(false, 10, Some(10), unexpected),
+            Unproven
+        );
+        assert_eq!(addressed_ancestry(false, 10, None, unexpected), Unproven);
+        assert_eq!(
+            addressed_ancestry(true, 10, Some(11), unexpected),
+            OutsideTargetWindow
+        );
+        assert_eq!(
+            addressed_ancestry(true, 10, Some(10), unexpected),
+            ProvenDescendant
+        );
+        assert_eq!(addressed_ancestry(true, 10, None, || false), Unproven);
+        assert_eq!(addressed_ancestry(true, 10, None, || true), ProvenAppMenu);
+    }
 
     #[test]
     fn windowless_keyboard_delivery_does_not_follow_an_unbound_element() {

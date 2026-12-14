@@ -445,8 +445,25 @@ fn bundle_id_for_app_path(app_path: &str) -> Option<String> {
 ///   * `kind` (`"desktop"` on macOS).
 pub fn list_all_apps() -> Vec<AppInfo> {
     let (running, accessory, background) = list_running_apps_native();
-    let installed = scan_installed_apps();
+    let installed = scan_installed_apps(None);
     merge_app_lists(running, accessory, background, installed)
+}
+
+/// Keep the same path-based identity, policy and metadata as the full inventory.
+/// Only skip reading plists for bundles that cannot match a live process; never
+/// cache installation state across requests or match by bundle identifier alone.
+pub fn list_running_apps_for_inventory() -> Vec<AppInfo> {
+    let (running, accessory, background) = list_running_apps_native();
+    let live_paths = running
+        .iter()
+        .chain(&accessory)
+        .chain(&background)
+        .filter_map(|app| app.launch_path.as_deref())
+        .collect();
+    let installed = scan_installed_apps(Some(&live_paths));
+    let mut apps = merge_app_lists(running, accessory, background, installed);
+    apps.retain(|app| app.running);
+    apps
 }
 
 fn merge_app_lists(
@@ -494,7 +511,7 @@ pub(crate) fn canonical_app_path(path: &str) -> String {
         .to_owned()
 }
 
-fn scan_installed_apps() -> Vec<AppInfo> {
+fn scan_installed_apps(live_paths: Option<&std::collections::HashSet<&str>>) -> Vec<AppInfo> {
     let dirs = [
         "/Applications",
         "/Applications/Utilities",
@@ -518,9 +535,15 @@ fn scan_installed_apps() -> Vec<AppInfo> {
             if path.extension().and_then(|e| e.to_str()) != Some("app") {
                 continue;
             }
+            let launch_path = path.to_str().map(canonical_app_path);
+            if live_paths
+                .is_some_and(|paths| !launch_path.as_deref().is_some_and(|p| paths.contains(p)))
+            {
+                continue;
+            }
             let plist_path = path.join("Contents/Info.plist");
             if let Some(mut info) = read_app_plist(&plist_path) {
-                info.launch_path = path.to_str().map(canonical_app_path);
+                info.launch_path = launch_path;
                 info.kind = Some("desktop".to_owned());
                 info.last_used = fs_last_used(&path);
                 result.push(info);

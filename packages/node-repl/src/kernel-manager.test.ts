@@ -172,6 +172,52 @@ it('forwards native UI disabling flags to the kernel without unrelated arguments
 });
 
 describe('NodeReplKernelManager', () => {
+  it('discards partial saves and rejects stale generations and oversized output', async () => {
+    const { stats } = await run('void 0');
+    const dir = manager.getSessionTmpDir()!;
+    const initial = fs.readdirSync(dir);
+    const write = vi.spyOn(fs, 'writeFileSync').mockImplementationOnce(() => {
+      throw new Error('volume full');
+    });
+    try {
+      expect(manager.saveOutput(['text'], stats.generation)).toBeUndefined();
+      expect(write).toHaveBeenCalledOnce();
+    } finally {
+      write.mockRestore();
+    }
+    expect(
+      manager.saveOutput(['界'.repeat(6 * 1024 * 1024)], stats.generation),
+    ).toBeUndefined();
+    expect(fs.readdirSync(dir)).toEqual(initial);
+    await manager.reset();
+    expect(manager.saveOutput(['stale'], stats.generation)).toBeUndefined();
+  });
+
+  it.skipIf(process.platform !== 'darwin')(
+    'only supplies a default macOS PATH when absent',
+    async () => {
+      const root = path.join(workDir, 'node_modules');
+      createEsmPackage(
+        root,
+        'path-fixture',
+        'export const value = process.env.PATH;',
+      );
+      await manager.addModuleRoot(root);
+      const code = 'nodeRepl.write((await import("path-fixture")).value);';
+      const original = process.env['PATH'];
+      try {
+        process.env['PATH'] = '/usr/bin';
+        expect(texts(await run(code))).toEqual(['/usr/bin']);
+        await manager.reset();
+        delete process.env['PATH'];
+        expect(texts(await run(code))[0]).toMatch(/^\/usr\/bin:\/bin:/);
+      } finally {
+        if (original === undefined) delete process.env['PATH'];
+        else process.env['PATH'] = original;
+      }
+    },
+  );
+
   it('awaits Computer Use session cleanup on reset and disposal', async () => {
     const marker = path.join(workDir, 'cua-cleanup.txt');
     createEsmPackage(
@@ -2173,7 +2219,7 @@ describe('CUA cell delivery lifecycle', () => {
     );
     expect(texts(next).some((text) => text.includes('uncertain'))).toBe(false);
     const omitted = await run(
-      `await fixtureApp.getAXState(); nodeRepl.write('x'.repeat(50000));`,
+      `nodeRepl.write('y'.repeat(25000)); await fixtureApp.getAXState(); nodeRepl.write('x'.repeat(50000));`,
     );
     convertOutcomeToMcpResult(omitted, (tags) =>
       manager.recordDroppedTags(tags, omitted.stats.generation),
@@ -2187,7 +2233,7 @@ describe('CUA cell delivery lifecycle', () => {
       force_full: true,
     });
   });
-  it.each(['model', 'kernel', 'host'] as const)(
+  it.each(['inline', 'kernel', 'host'] as const)(
     'preserves bounded delivery facts across the %s text budget with the actual facade',
     async (limit) => {
       await prepareCuaFixture();
@@ -2209,11 +2255,12 @@ describe('CUA cell delivery lifecycle', () => {
             : '';
       const result = await run(`
         ${rawNoise}
+        ${limit === 'inline' ? "nodeRepl.write('y'.repeat(25000));" : ''}
         for (var i = 0; i < 10; i++) await budgetApp.click(1);
         await budgetApp.getAXState();
         for (var i = 0; i < 10; i++) await budgetApp.click(1);
         await budgetApp.getAXState();
-        ${limit === 'model' ? "nodeRepl.write('x'.repeat(50000));" : ''}
+        ${limit === 'inline' ? "nodeRepl.write('x'.repeat(50000));" : ''}
       `);
       expect(result.error).toBeUndefined();
       expect(result.status).toBe('ok');
@@ -2235,8 +2282,8 @@ describe('CUA cell delivery lifecycle', () => {
       expect(estimateTextTokenUnits(visible)).toBeLessThanOrEqual(
         MAX_MODEL_TEXT_TOKENS * TOKEN_ESTIMATE_UNITS_PER_TOKEN,
       );
-      expect(result.rawTextTruncated).toBe(limit !== 'model');
-      if (limit === 'model') expect(dropped).toEqual(['fixture']);
+      expect(result.rawTextTruncated).toBe(limit !== 'inline');
+      if (limit === 'inline') expect(dropped).toEqual(['fixture']);
       const next = await run(`nodeRepl.write('next');`);
       expect(next.advisory).toBeUndefined();
       expect(texts(next)).toEqual(['next']);

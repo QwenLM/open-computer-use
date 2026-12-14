@@ -70,8 +70,18 @@ struct CfRange {
     length: isize,
 }
 
-/// Whether `element` sits in a document window (its window has an
-/// `AXDocument` URL).
+fn is_local_document_url(url: &str) -> bool {
+    let url = url.trim();
+    let path = url
+        .strip_prefix("file://localhost")
+        .or_else(|| url.strip_prefix("file://"))
+        .unwrap_or(url);
+    path.starts_with('/') && !path.starts_with("//") && path.len() > 1
+}
+
+/// Whether `element` sits in a local file document window (its window has a
+/// `file://` or local-path `AXDocument` URL). Browser windows expose web URLs
+/// (`http://`, `https://`, etc.) in `AXDocument` and are not saveable NSDocuments.
 ///
 /// # Safety
 /// `element` must be a live `AXUIElementRef`.
@@ -81,7 +91,7 @@ unsafe fn in_document_window(element: AXUIElementRef) -> bool {
     };
     let document = copy_string_attr(window, "AXDocument");
     core_foundation::base::CFRelease(window as _);
-    document.is_some_and(|url| !url.is_empty())
+    document.is_some_and(|url| is_local_document_url(&url))
 }
 
 /// Whether the app's key window (its `AXFocusedWindow`) is the element's
@@ -261,6 +271,27 @@ unsafe fn caret_to_end_of(element: AXUIElementRef) {
 #[cfg(test)]
 mod tests {
     use super::DocumentEdited;
+
+    #[test]
+    fn document_edit_requires_a_local_path() {
+        for url in [
+            "file:///Documents/notes.txt",
+            "file://localhost/path",
+            "/path",
+        ] {
+            assert!(super::is_local_document_url(url));
+        }
+        for url in [
+            "",
+            "https://example.org/",
+            "about:blank",
+            "file://remote/share",
+            "//remote/share",
+            "file://",
+        ] {
+            assert!(!super::is_local_document_url(url));
+        }
+    }
 
     #[test]
     fn only_a_document_left_unedited_gets_a_warning() {

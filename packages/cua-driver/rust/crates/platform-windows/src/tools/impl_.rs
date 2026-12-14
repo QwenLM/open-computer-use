@@ -977,7 +977,9 @@ impl Tool for ListAppsTool {
                 For just opening an app — running or not — call launch_app({path: ...}) \
                 directly; list_apps is not a prerequisite."
                     .into(),
-            input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
+            input_schema: json!({"type":"object","properties":{
+                "running_only":{"type":"boolean","description":"Only return apps with top-level windows. Default false."}
+            },"additionalProperties":false}),
             read_only: true,
             destructive: false,
             idempotent: true,
@@ -985,20 +987,21 @@ impl Tool for ListAppsTool {
         })
     }
 
-    async fn invoke(&self, _args: Value) -> ToolResult {
+    async fn invoke(&self, args: Value) -> ToolResult {
+        use cua_driver_core::tool_args::ArgsExt;
+        let running_only = args.bool_or("running_only", false);
         // Strategy:
         // 1. Enumerate top-level visible windows → derive the set of running pids
         //    that have a user-facing surface.
-        // 2. Enumerate the process table to map pid → executable name and full
-        //    path (used to merge against Start-Menu / UWP launch_paths).
-        // 3. Enumerate installed apps from Start-Menu shortcuts + WinRT
-        //    PackageManager. Each installed entry has a launch_path.
+        // 2. Map pid → executable basename for matching Start Menu shortcuts.
+        // 3. Keep shortcut aliases in both modes. WinRT package identities
+        //    never participate in the running process merge.
         // 4. Merge: a running pid whose executable path matches an installed
         //    desktop launch_path becomes a single entry with running=true and
         //    that launch_path. Remaining installed entries are emitted with
         //    running=false, pid=0. Remaining running pids (no installed-app
         //    match) are emitted as running=true with launch_path=null.
-        let apps = tokio::task::spawn_blocking(|| -> Vec<serde_json::Value> {
+        let apps = tokio::task::spawn_blocking(move || -> Vec<serde_json::Value> {
             use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
             use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
@@ -1008,6 +1011,9 @@ impl Tool for ListAppsTool {
             let t0 = std::time::Instant::now();
             let wins = crate::win32::list_windows_via_win32(None);
             tracing::debug!(target: "list_apps", "step 1 list_windows: {} wins ({}ms)", wins.len(), t0.elapsed().as_millis());
+            if running_only && wins.is_empty() {
+                return Vec::new();
+            }
             let mut seen_pids = std::collections::HashSet::new();
             let mut running_pids: Vec<u32> = Vec::new();
             for w in &wins {
@@ -1030,7 +1036,7 @@ impl Tool for ListAppsTool {
                 procs.iter().map(|p| (p.pid, p.name.clone())).collect();
 
             let t3 = std::time::Instant::now();
-            let installed = crate::win32::list_installed_apps();
+            let installed = crate::win32::installed_apps::list_app_launchers(running_only);
             tracing::debug!(target: "list_apps", "step 4 list_installed_apps: {} installed ({}ms)", installed.len(), t3.elapsed().as_millis());
             // Process discovery supplies a basename. Retain ambiguous launchers
             // separately rather than attributing a running pid to a profile by
@@ -1124,6 +1130,9 @@ impl Tool for ListAppsTool {
                     out.push(entry);
                     best_by_app_key.insert(dedup_key, (out_idx, rank));
                 }
+            }
+            if running_only {
+                return out;
             }
             for (i, app) in installed.iter().enumerate() {
                 if consumed_installed.contains(&i) { continue }

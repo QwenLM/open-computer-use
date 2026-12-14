@@ -204,9 +204,9 @@ function pushText(blocks: OutputBlock[], text: string): void {
 export function convertOutcomeToMcpResult(
   outcome: NodeReplExecOutcome,
   reportDroppedTags?: (tags: NodeReplOutputTag[]) => void,
+  saveOutput?: (parts: string[]) => string | undefined,
 ): CallToolResult {
   const blocks: OutputBlock[] = [];
-  const truncationNotice = `[node_repl: earlier output omitted near ${MAX_MODEL_TEXT_TOKENS} estimated tokens]\n`;
   const droppedImagesNotice =
     outcome.imagesDropped > 0
       ? `[${outcome.imagesDropped} image(s) dropped by the raw sanity limit]\n`
@@ -246,211 +246,186 @@ export function convertOutcomeToMcpResult(
   const advisoryNotice = advisory
     ? `Sent but not confirmed: ${advisoryItems.join('; ')}${advisoryRest}. Observe before retrying.\n`
     : '';
-  const advisoryNoticeUnits = estimateTextTokenUnits(advisoryNotice);
-  const noticeSeparators = '\n\n\n\n';
-  // Reserve for a worst-case "images omitted" notice too, so emitting it cannot
-  // push the result past the token budget (notices bypass the event text budget).
-  const imagesOmittedNoticeReserve =
-    '[999 earlier image(s) omitted: model image budget exceeded]\n';
-  const fixedNoticeUnits = estimateTextTokenUnits(
-    truncationNotice +
-      droppedImagesNotice +
-      imagesOmittedNoticeReserve +
-      noticeSeparators,
-  );
-  const cappedStatusNotice = capTextToTokenUnits(
-    statusNotice,
-    Math.max(0, MAX_MODEL_TEXT_UNITS - fixedNoticeUnits - advisoryNoticeUnits),
-  );
-  const reservedTextUnits =
-    fixedNoticeUnits + estimateTextTokenUnits(cappedStatusNotice.text);
-  let remainingTextUnits = Math.max(
-    0,
-    MAX_MODEL_TEXT_UNITS - reservedTextUnits,
-  );
-  let textWasTruncated = cappedStatusNotice.truncated;
-  let validImages = 0;
-  let originalAdvisoryCount = 0;
-  let originalTextUnits = 0;
-  const imageVerdicts = new Map<
-    NodeReplImageEvent,
-    ReturnType<typeof validateImage>
-  >();
-  // Deduplicate redundant untagged nodeRepl.write(...) echoes of an already-emitted
-  // auto-displayed observation or documentation block within the same execution
-  // (e.g. `var st = await app.getAXStateAndScreenshot(); nodeRepl.write(st.state);`).
-  // Keeping the earlier (typically tagged) event prevents doubling the output,
-  // hitting the 10k-token budget, and falsely dropping the cua.state revision tag.
-  const DEDUP_MIN_CHARS = 120;
-  const seenLargeWrites = new Set<string>();
-  const duplicateEventIndices = new Set<number>();
-  for (let index = 0; index < outcome.events.length; index++) {
-    const event = outcome.events[index];
-    if (event.type !== 'text' || event.kind !== 'write' || event.advisory) continue;
-    const normalized = event.text.trim();
-    if (normalized.length < DEDUP_MIN_CHARS) continue;
-    if (!event.tag && seenLargeWrites.has(normalized)) {
-      duplicateEventIndices.add(index);
-      continue;
-    }
-    seenLargeWrites.add(normalized);
-  }
-
-  if (advisory) {
-    for (let index = 0; index < outcome.events.length; index++) {
-      if (duplicateEventIndices.has(index)) continue;
-      const event = outcome.events[index];
-      if (event.type === 'text') {
-        originalAdvisoryCount += event.advisory?.count ?? 0;
-        if (originalTextUnits <= remainingTextUnits)
-          originalTextUnits += estimateTextTokenUnits(renderText(event));
-      } else {
-        const verdict = validateImage(event);
-        imageVerdicts.set(event, verdict);
-        if (originalTextUnits <= remainingTextUnits) {
-          originalTextUnits += estimateTextTokenUnits(
-            !verdict.ok
-              ? `[image rejected: ${verdict.reason}]`
-              : event.metadata === undefined
-                ? ''
-                : `[image metadata] ${event.metadata}\n`,
-          );
-        }
-      }
-    }
-  }
-  const summarizeAdvisory =
-    advisory &&
-    (originalAdvisoryCount !== advisory.count ||
-      outcome.rawTextTruncated ||
-      originalTextUnits > remainingTextUnits);
-  if (summarizeAdvisory) remainingTextUnits -= advisoryNoticeUnits;
-
   const droppedTags = new Map<string, NodeReplOutputTag>();
   const dropTag = (tag?: NodeReplOutputTag) => {
     if (tag) droppedTags.set(tag.app, tag);
   };
-  const selectText = (text: string, tag?: NodeReplOutputTag): OutputBlock[] => {
-    if (text.length === 0) return [];
-    const taken = takeTextWithinTokenUnits(text, remainingTextUnits, true);
-    if (taken.complete) {
-      remainingTextUnits -= taken.units;
-      return [{ type: 'text', text }];
-    }
-    textWasTruncated = true;
-    dropTag(tag);
-    const ellipsisUnits = estimateTextTokenUnits('…');
-    const tail =
-      remainingTextUnits >= ellipsisUnits
-        ? '…' +
-          takeTextWithinTokenUnits(
-            text,
-            remainingTextUnits - ellipsisUnits,
-            true,
-          ).text
-        : '';
-    remainingTextUnits = 0;
-    return tail ? [{ type: 'text', text: tail }] : [];
-  };
 
-  const pushNotice = (notice: string) => {
-    if (notice.length === 0) return;
-    const previous = blocks.at(-1);
-    if (previous && previous.type === 'text' && !previous.text.endsWith('\n')) {
-      pushText(blocks, '\n');
-    }
-    pushText(blocks, notice);
-  };
-
-  // The status notice leads the output so the model sees the failure first.
-  pushNotice(cappedStatusNotice.text);
-  if (summarizeAdvisory) pushNotice(advisoryNotice);
-
-  let imageBytesEmitted = 0;
+  // Select the newest images first. Only retained metadata uses the text budget.
+  const selectedImages = new Map<number, ImageBlock | string>();
+  let imageCount = 0;
+  let imageBytes = 0;
   let imagesOverBudget = 0;
-
-  const selected: OutputBlock[][] = new Array(outcome.events.length);
   for (let index = outcome.events.length - 1; index >= 0; index--) {
-    if (duplicateEventIndices.has(index)) {
-      selected[index] = [];
-      continue;
-    }
     const event = outcome.events[index];
-    if (event.type === 'text') {
-      if (summarizeAdvisory && event.advisory) {
-        selected[index] = [];
-        continue;
-      }
-      selected[index] = selectText(renderText(event), event.tag);
-      continue;
-    }
-    const verdict = imageVerdicts.get(event) ?? validateImage(event);
+    if (event.type !== 'image') continue;
+    const verdict = validateImage(event);
     if (!verdict.ok) {
-      selected[index] = selectText(`[image rejected: ${verdict.reason}]`);
+      selectedImages.set(index, `[image rejected: ${verdict.reason}]`);
       dropTag(event.tag);
-      continue;
-    }
-    if (
-      validImages >= MAX_MODEL_IMAGES ||
-      imageBytesEmitted + verdict.byteLength > MAX_MODEL_IMAGE_TOTAL_BYTES
+    } else if (
+      imageCount >= MAX_MODEL_IMAGES ||
+      imageBytes + verdict.byteLength > MAX_MODEL_IMAGE_TOTAL_BYTES
     ) {
       imagesOverBudget++;
       dropTag(event.tag);
-      selected[index] = [];
-      continue;
+    } else {
+      imageCount++;
+      imageBytes += verdict.byteLength;
+      selectedImages.set(index, {
+        type: 'image',
+        data: event.data,
+        mimeType: event.mimeType,
+      });
     }
-    validImages++;
-    imageBytesEmitted += verdict.byteLength;
-    selected[index] = [
-      ...(event.metadata === undefined
-        ? []
-        : selectText(`[image metadata] ${event.metadata}\n`, event.tag)),
-      { type: 'image', data: event.data, mimeType: event.mimeType },
-    ];
   }
-  let previousWasStructuredText = false;
-  for (let index = 0; index < selected.length; index++) {
-    const selection = selected[index];
-    if (selection.length === 0) continue;
-    const event = outcome.events[index];
-    // Image metadata remains a separate block immediately before its image.
-    if (selection.at(-1)?.type === 'image') {
-      blocks.push(...selection);
-      previousWasStructuredText = false;
-      continue;
+  const footer = [
+    outcome.rawTextTruncated
+      ? '[node_repl: output truncated at the raw text limit]\n'
+      : '',
+    droppedImagesNotice,
+    imagesOverBudget
+      ? `[${imagesOverBudget} earlier image(s) omitted: image budget exceeded]\n`
+      : '',
+  ].join('');
+  const textBudget =
+    MAX_MODEL_TEXT_UNITS - estimateTextTokenUnits(footer ? `\n${footer}` : '');
+
+  // Measure exactly the text that will be emitted, including separators. Image
+  // payloads never enter the text stream, even when their metadata is split.
+  type Entry = {
+    text: string;
+    units: number;
+    tag?: NodeReplOutputTag;
+    image?: ImageBlock;
+  };
+  function renderBody(summarize: boolean) {
+    const entries: Entry[] = [];
+    const observations = new Set<string>();
+    let units = 0;
+    let advisoryCount = 0;
+    let previousStructured = false;
+    function append(text: string, tag?: NodeReplOutputTag, image?: ImageBlock) {
+      const size = estimateTextTokenUnits(text);
+      units += size;
+      entries.push({ text, units: size, tag, image });
     }
-    const isStructuredText =
-      event.type === 'text' &&
-      (event.tag?.source === 'cua.state' || Boolean(event.advisory));
-    for (const block of selection) {
-      if (block.type !== 'text') continue;
-      const previous = blocks.at(-1);
+    for (const [index, event] of outcome.events.entries()) {
+      let text: string;
+      let structured = false;
+      if (event.type === 'image') {
+        const selected = selectedImages.get(index);
+        if (!selected) continue;
+        if (typeof selected !== 'string') {
+          append(
+            event.metadata === undefined
+              ? ''
+              : `[image metadata] ${event.metadata}\n`,
+            event.tag,
+            selected,
+          );
+          previousStructured = false;
+          continue;
+        }
+        text = selected;
+      } else {
+        if (summarize && event.advisory) continue;
+        advisoryCount += event.advisory?.count ?? 0;
+        text = renderText(event);
+        if (!text) continue;
+        structured = Boolean(event.tag || event.advisory);
+        if (event.kind === 'write' && !event.advisory && text.length >= 120) {
+          if (event.tag) observations.add(text);
+          else if (observations.has(text)) continue;
+        }
+      }
+      const previous = entries.at(-1);
       if (
         previous &&
-        previous.type === 'text' &&
-        (previousWasStructuredText || isStructuredText) &&
+        !previous.image &&
+        (previousStructured || structured) &&
         !previous.text.endsWith('\n') &&
-        !block.text.startsWith('\n')
-      ) {
-        pushText(blocks, '\n');
-      }
-      pushText(blocks, block.text);
+        !text.startsWith('\n')
+      )
+        append('\n');
+      append(text, event.tag);
+      previousStructured = structured;
     }
-    previousWasStructuredText = isStructuredText;
+    return { entries, units, advisoryCount };
+  }
+
+  const statusUnits = estimateTextTokenUnits(statusNotice);
+  let body = renderBody(false);
+  const summarize =
+    advisory &&
+    (body.advisoryCount !== advisory.count ||
+      outcome.rawTextTruncated ||
+      body.units + statusUnits > textBudget);
+  if (summarize) body = renderBody(true);
+  const summary = summarize ? advisoryNotice : '';
+  const available = textBudget - estimateTextTokenUnits(summary);
+  const truncateBody = body.units > 0 && body.units + statusUnits > available;
+  let middle = '';
+  if (truncateBody) {
+    const file = saveOutput?.(body.entries.map((entry) => entry.text));
+    const marker = '\n[node_repl: middle output omitted at the inline text limit';
+    middle = `${marker}]\n`;
+    if (file) {
+      const withPath = `${marker}; captured text saved to: ${JSON.stringify(file)}]\n`;
+      if (estimateTextTokenUnits(withPath) <= available / 2) middle = withPath;
+    }
+  }
+  const remaining = available - estimateTextTokenUnits(middle);
+  const status = capTextToTokenUnits(
+    statusNotice,
+    statusUnits > remaining
+      ? remaining - estimateTextTokenUnits('\n')
+      : remaining,
+  );
+  const header = status.truncated ? `${status.text}\n` : status.text;
+  pushText(blocks, header + summary);
+
+  // A single omitted interval keeps the opening context and favors the newest
+  // text. Walk entries in order so an image never moves or appears twice.
+  const bodyBudget = remaining - estimateTextTokenUnits(header);
+  const headEnd = truncateBody
+    ? Math.floor(bodyBudget * (imageCount ? 0.25 : 0.35))
+    : body.units;
+  const tailStart = body.units - (bodyBudget - headEnd);
+  let offset = 0;
+  for (const { text, units, tag, image } of body.entries) {
+    const end = offset + units;
+    const emitText = (value: string) => {
+      if (image && value) blocks.push({ type: 'text', text: value });
+      else pushText(blocks, value);
+    };
+    if (units > 0 && offset < tailStart && end > headEnd) {
+      dropTag(tag);
+      if (offset < headEnd)
+        emitText(takeTextWithinTokenUnits(text, headEnd - offset).text);
+      if (middle) {
+        pushText(blocks, middle);
+        middle = '';
+      }
+      if (end > tailStart)
+        emitText(takeTextWithinTokenUnits(text, end - tailStart, true).text);
+    } else {
+      emitText(text);
+    }
+    if (image) blocks.push(image);
+    offset = end;
   }
   reportDroppedTags?.([...droppedTags.values()]);
-
-  if (textWasTruncated || outcome.rawTextTruncated) {
+  if (truncateBody || status.truncated || outcome.rawTextTruncated) {
     debugLogger.debug(
-      `[node-repl] model text truncated (generation=${outcome.stats.generation}, pid=${outcome.stats.pid ?? 'none'}, modelBudgetTokens=${MAX_MODEL_TEXT_TOKENS}, rawTextTruncated=${outcome.rawTextTruncated})`,
+      `[node-repl] text truncated (generation=${outcome.stats.generation}, pid=${outcome.stats.pid ?? 'none'}, rawTextTruncated=${outcome.rawTextTruncated})`,
     );
-    pushNotice(truncationNotice);
   }
-  pushNotice(droppedImagesNotice);
-  if (imagesOverBudget > 0) {
-    pushNotice(
-      `[${imagesOverBudget} earlier image(s) omitted: model image budget exceeded]\n`,
-    );
+  if (footer) {
+    const previous = blocks.at(-1);
+    if (previous?.type === 'text' && !previous.text.endsWith('\n'))
+      pushText(blocks, '\n');
+    pushText(blocks, footer);
   }
 
   const content: OutputBlock[] =

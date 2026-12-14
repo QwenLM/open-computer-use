@@ -387,7 +387,18 @@ impl Tool for ListAppsTool {
                     .find(|window| window.xid == active_xid)
                     .and_then(|window| window.pid)
             });
-            let procs = crate::proc_fs::list_processes();
+            let procs = if running_only {
+                let owners: std::collections::HashSet<_> =
+                    windows.iter().filter_map(|window| window.pid).collect();
+                let procs = crate::proc_fs::list_processes_matching(|pid| owners.contains(&pid));
+                if procs.is_empty() {
+                    return Ok(Vec::new());
+                }
+                procs
+            } else {
+                crate::proc_fs::list_processes()
+            };
+            // Even live apps need XDG names, IDs and StartupWMClass aliases.
             let installed = crate::installed_apps::list_installed_apps();
             Ok(app_records_with_active(
                 &procs,
@@ -584,8 +595,11 @@ fn app_records_with_active(
             best_by_app_key.insert(dedup_key, (out_idx, rank));
         }
     }
+    if running_only {
+        return out;
+    }
     for (i, app) in installed.iter().enumerate() {
-        if running_only || consumed.contains(&i) {
+        if consumed.contains(&i) {
             continue;
         }
         out.push(json!({
@@ -10121,6 +10135,10 @@ mod app_discovery_tests {
 
         let apps = app_records_with_active(&procs, &installed, &windows, true, Some(201));
         assert_eq!(apps.len(), 2, "multi-PID chrome must fold into one entry");
+        assert_eq!(
+            apps,
+            app_records_with_active(&procs, &installed, &windows, false, Some(201))
+        );
 
         let writer = apps
             .iter()

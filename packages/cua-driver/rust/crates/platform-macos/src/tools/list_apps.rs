@@ -58,11 +58,11 @@ impl Tool for ListAppsTool {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let apps = tokio::task::spawn_blocking(move || {
-            let mut apps = crate::apps::list_all_apps();
             if running_only {
-                apps.retain(|app| app.running);
+                crate::apps::list_running_apps_for_inventory()
+            } else {
+                crate::apps::list_all_apps()
             }
-            apps
         })
         .await
         .unwrap_or_default();

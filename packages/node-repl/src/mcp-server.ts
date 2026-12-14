@@ -82,7 +82,7 @@ export function createNodeReplMcpServer(context: NodeReplServerContext): {
       await manager.addModuleRoot(root);
   })();
   void initialized.catch(() => undefined);
-  let active: AbortController | undefined;
+  let active: { controller: AbortController; done: Promise<void> } | undefined;
 
   const server = new McpServer(
     { name: 'node-repl', version: resolvePackageVersion() },
@@ -118,16 +118,23 @@ export function createNodeReplMcpServer(context: NodeReplServerContext): {
       },
     },
     async ({ code, timeout_ms, title }, extra): Promise<CallToolResult> => {
+      // Cancellation reaches the client before the kernel finishes cleanup.
+      // Only a cancelled call can be waited out; reject normal concurrent calls.
+      if (active?.controller.signal.aborted) await active.done;
+      if (extra.signal.aborted) return cellError('Execution was cancelled.');
       if (active)
         return cellError(
           'A js call is already running. Wait for its terminal result.',
         );
       if (title) debugLogger.debug(`exec cell: ${title}`);
       const controller = new AbortController();
-      active = controller;
+      let releaseDone!: () => void;
+      const done = new Promise<void>((resolve) => {
+        releaseDone = resolve;
+      });
+      active = { controller, done };
       const onAbort = () => controller.abort();
       extra.signal.addEventListener('abort', onAbort, { once: true });
-      if (extra.signal.aborted) controller.abort();
       try {
         await initialized;
         const outcome = await manager.exec({
@@ -135,8 +142,20 @@ export function createNodeReplMcpServer(context: NodeReplServerContext): {
           timeoutMs: timeout_ms ?? DEFAULT_TIMEOUT_MS,
           signal: controller.signal,
         });
-        return convertOutcomeToMcpResult(outcome, (tags) =>
-          manager.recordDroppedTags(tags, outcome.stats.generation),
+        const generation = outcome.stats.generation;
+        if (extra.signal.aborted) {
+          // A cancelled transport does not deliver even fully rendered state.
+          for (const { tag } of outcome.events) {
+            if (tag) manager.recordDroppedTags([tag], generation);
+          }
+          return cellError('Execution was cancelled.');
+        }
+        return convertOutcomeToMcpResult(
+          outcome,
+          (tags) => manager.recordDroppedTags(tags, generation),
+          controller.signal.aborted
+            ? undefined
+            : (parts) => manager.saveOutput(parts, generation),
         );
       } catch (error) {
         return cellError(
@@ -144,7 +163,8 @@ export function createNodeReplMcpServer(context: NodeReplServerContext): {
         );
       } finally {
         extra.signal.removeEventListener('abort', onAbort);
-        if (active === controller) active = undefined;
+        active = undefined;
+        releaseDone();
       }
     },
   );
@@ -164,7 +184,7 @@ export function createNodeReplMcpServer(context: NodeReplServerContext): {
       inputSchema: {},
     },
     async (): Promise<CallToolResult> => {
-      active?.abort();
+      active?.controller.abort();
       try {
         await initialized;
         await manager.reset();
@@ -187,7 +207,7 @@ export function createNodeReplMcpServer(context: NodeReplServerContext): {
   return {
     server,
     async dispose() {
-      active?.abort();
+      active?.controller.abort();
       await manager.dispose();
     },
   };
