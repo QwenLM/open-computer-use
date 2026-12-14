@@ -158,8 +158,14 @@ try {
   writeFileSync(entryPath, readFileSync(entryPath, "utf8") + "\n" +
     readFileSync(join(scriptDirectory, "node-main-run-loop.rs"), "utf8"))
 
-  const args = ["build", "--release", "--manifest-path", join(runtimeRoot, "napi", "Cargo.toml")]
+  const darwin = target ? target.endsWith("-apple-darwin") : process.platform === "darwin"
+  const args = [darwin ? "rustc" : "build", "--release", "--manifest-path", join(runtimeRoot, "napi", "Cargo.toml")]
   if (target) args.push("--target", target)
+  if (darwin) {
+    // The default Mach-O install name contains the temporary build directory.
+    // Pass the linker argument only to the final library, not its dependencies.
+    args.push("--lib", "--", "-C", "link-arg=-Wl,-install_name,@rpath/cua_driver_node_runtime.node")
+  }
   const result = spawnSync("cargo", args, {
     env: cargoEnvironment(),
     stdio: "inherit",

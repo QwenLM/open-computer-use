@@ -1,3 +1,12 @@
+# 0.33.0 (unreleased)
+
+- Resolve running applications before requesting the complete installed inventory. Preserve platform launcher aliases, full discovery, and cold-launch behavior across macOS, Windows, and Linux.
+- Improve macOS accessibility reads, exact-window and text-focus checks, date and string value readback, and local document detection. Keep web writes unverified when only an accessibility echo is available.
+- Keep hidden programmatic observations in memory unless explicitly limited. Preserve the beginning and end of long Node REPL output, rotate session-local text files, and wait for cancelled calls to finish cleanup.
+- Link the macOS Node runtime with a relative install name and verify it for both architectures before packaging.
+
+See [design notes](../../../docs/design/desktop-inventory-and-observation-delivery.md) and [release preparation history](../../../docs/histories/2026-12-13-release-0.33.0-preparation.md).
+
 # 0.32.0 (unreleased)
 
 - Overhaul Linux AT-SPI observation and projection (`platform-linux`): expand the AT-SPI Tokio runtime to 4 threads with a 5-second `OBSERVATION_WALK_BUDGET` and reconnectable `SHARED_CONNECTION`; address cached `AtspiIdentity` proxies directly across actions and readbacks with dual-unique `ElementRefetchSignature` stale recovery; batch per-node property reads and `GetChildren` traversal; replace `Action.GetActions()` with concurrent `get_name(0..n)` to avoid libdbus marshaling aborts on `at-spi2-atk` bridges; skip full-tree bounds queries on `app_context: true` reads; skip `Text` on non-editable structural containers with children and strip `U+FFFC` embedded-object placeholders; filter Chromium Views `view_\d+` IDs; and add `ProjectionMode::App` in `atspi/projection.rs` so pre-walk indices and boilerplate/inherited actions do not block empty wrapper collapse or redundant static-text deduplication.
