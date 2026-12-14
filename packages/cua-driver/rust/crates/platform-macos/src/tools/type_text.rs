@@ -1147,22 +1147,53 @@ fn type_app_text(
             }
         }
     }
-    let target = unsafe { crate::ax::exact_target::focused_element_in_window(pid, window) }
-        .ok_or_else(|| {
-            anyhow::anyhow!("no_focused_text_input: no text input is focused in this window")
-        })?;
+    // A click may briefly leave the app without a focused element. Retry only
+    // that absence, not a live non-text destination. Never force focus.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(120);
+    let mut focused = unsafe { crate::ax::exact_target::focused_element_in_window(pid, window) };
+    while focused.is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        focused = unsafe {
+            crate::ax::exact_target::focused_element_in_window_before(pid, window, Some(deadline))
+        };
+    }
+    let target = focused.ok_or_else(|| {
+        anyhow::anyhow!("no_focused_text_input: no text input is focused in this window")
+    })?;
     let _release = Release(target);
     let role = unsafe { copy_string_attr(target, "AXRole") }.unwrap_or_default();
     let in_web_area = target_in_web_area(pid, Some((target as usize, None)), Some(window));
-    let is_editable_incrementor = role == "AXIncrementor"
-        && (in_web_area || unsafe { super::select_text::read_range(target) }.is_some());
+    let explicit_editable = in_web_area
+        && matches!(
+            role.as_str(),
+            "AXGroup" | "AXStaticText" | "AXWebArea" | "AXIncrementor"
+        )
+        && unsafe { crate::ax::bindings::copy_bool_attr(target, "AXEditable") } == Some(true)
+        && unsafe { crate::ax::bindings::copy_bool_attr(target, "AXFocused") } == Some(true);
+    let is_editable_incrementor =
+        role == "AXIncrementor" && unsafe { super::select_text::read_range(target) }.is_some();
     if !matches!(
         role.as_str(),
         "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox"
     ) && !is_editable_incrementor
+        && !explicit_editable
     {
         anyhow::bail!("no_focused_text_input: focused role {role} is not a text input");
     }
+    // Preparing the keyboard can change the first responder even within one
+    // window. Neither a matching PID nor a second editable role proves identity.
+    let require_same_focus = || -> anyhow::Result<()> {
+        let current =
+            unsafe { crate::ax::exact_target::focused_element_in_window(pid, window) }.map(Release);
+        anyhow::ensure!(
+            current.as_ref().is_some_and(|current| unsafe {
+                core_foundation::base::CFEqual(current.0 as _, target as _) != 0
+            }) && !crate::ax::bindings::focused_window_id_of_pid(pid)
+                .is_some_and(|id| id != window),
+            "no_focused_text_input: focus changed before text delivery"
+        );
+        Ok(())
+    };
     let before = unsafe { copy_string_attr(target, "AXValue") };
     // Inside web content (Chromium / Electron / WebKit), AXSelectedText writes
     // frequently bypass framework input handlers or revert on readback. Route
@@ -1201,6 +1232,7 @@ fn type_app_text(
                 Some(target as usize),
             )
         }?;
+        require_same_focus()?;
         crate::input::keyboard::type_text_with_delay(recipient, text, delay_ms)?;
         (PATH_KEY_EVENTS, false)
     } else {
@@ -1226,6 +1258,7 @@ fn type_app_text(
             })?;
         expected.splice(location..end, text.encode_utf16());
         let expected = String::from_utf16(&expected)?;
+        require_same_focus()?;
         let status = unsafe { set_string_attr(target, "AXSelectedText", text) };
         if status != kAXErrorSuccess {
             anyhow::bail!("write_not_applied: Unicode insertion returned AX error {status}; observe before retrying");

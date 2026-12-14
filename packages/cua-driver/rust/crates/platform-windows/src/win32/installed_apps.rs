@@ -58,15 +58,27 @@ pub struct InstalledApp {
 /// Errors from either source are swallowed — the goal is best-effort
 /// enumeration, not a guaranteed-complete catalog.
 pub fn list_installed_apps() -> Vec<InstalledApp> {
-    let mut out = Vec::new();
+    list_app_launchers(false)
+}
+
+pub(crate) fn list_app_launchers(running_only: bool) -> Vec<InstalledApp> {
     let t0 = std::time::Instant::now();
     let sm = scan_start_menu();
     tracing::debug!(target: "installed_apps", "scan_start_menu: {} entries ({}ms)", sm.len(), t0.elapsed().as_millis());
-    out.extend(sm);
-    let t1 = std::time::Instant::now();
-    let uwp = scan_uwp_packages();
-    tracing::debug!(target: "installed_apps", "scan_uwp_packages: {} entries ({}ms)", uwp.len(), t1.elapsed().as_millis());
-    out.extend(uwp);
+    merge_launchers(sm, running_only, scan_uwp_packages)
+}
+
+fn merge_launchers(
+    mut out: Vec<InstalledApp>,
+    running_only: bool,
+    scan_packages: impl FnOnce() -> Vec<InstalledApp>,
+) -> Vec<InstalledApp> {
+    if !running_only {
+        let t1 = std::time::Instant::now();
+        let uwp = scan_packages();
+        tracing::debug!(target: "installed_apps", "scan_uwp_packages: {} entries ({}ms)", uwp.len(), t1.elapsed().as_millis());
+        out.extend(uwp);
+    }
 
     // Dedupe by (kind, bundle_id) — Start Menu may list both a per-user and a
     // machine-wide shortcut for the same .exe target.
@@ -654,6 +666,34 @@ fn unix_secs_to_rfc3339(secs: i64) -> String {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn running_only_keeps_shortcut_aliases_without_scanning_packages() {
+        let shortcut = InstalledApp {
+            name: "Editor".into(),
+            bundle_id: r"C:\Apps\edit.exe".into(),
+            kind: "desktop".into(),
+            launch_path: r"C:\Apps\edit.exe --workspace".into(),
+            last_used: None,
+        };
+        let shortcuts = vec![shortcut.clone(), shortcut.clone()];
+        let live = merge_launchers(shortcuts.clone(), true, || panic!("unexpected WinRT scan"));
+        let full = merge_launchers(shortcuts, false, || {
+            vec![InstalledApp {
+                name: "Calculator".into(),
+                bundle_id: "fixture_calc".into(),
+                kind: "uwp".into(),
+                launch_path: r"shell:appsFolder\fixture_calc!App".into(),
+                last_used: None,
+            }]
+        });
+        assert_eq!(live.len(), 1);
+        assert_eq!(full.len(), 2);
+        assert_eq!(full[0].kind, "uwp");
+        assert_eq!(live[0].bundle_id, full[1].bundle_id);
+        assert_eq!(live[0].name, shortcut.name);
+        assert_eq!(live[0].launch_path, shortcut.launch_path);
+    }
 
     #[test]
     fn shortcut_environment_target_resolves_without_changing_arguments() {

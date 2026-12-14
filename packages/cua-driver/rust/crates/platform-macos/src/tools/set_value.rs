@@ -158,13 +158,29 @@ impl Tool for SetValueTool {
                 ))
             }
         };
+        // Keep the retain in the worker even if the caller abandons the request.
+        // Only an explicit invalid-element response proves the target is stale.
+        let element_guard = match tokio::task::spawn_blocking(move || unsafe {
+            let element = element_guard.as_ptr() as AXUIElementRef;
+            let _ = crate::ax::bindings::AXUIElementSetMessagingTimeout(element, 0.5);
+            let stale = crate::ax::bindings::copy_action_names_with_status(element).stale;
+            (element_guard, stale)
+        }).await {
+            Ok((guard, false)) => guard,
+            Ok((_, true)) => return ToolResult::computer_use_error(
+                "element_stale",
+                "set_value element is no longer valid in the live UI; getAXState before setting value",
+                false,
+            ),
+            Err(error) => return ToolResult::error(format!("set_value target read failed: {error}")),
+        };
         let element_ptr = element_guard.as_ptr();
 
         // set_value is an always-background semantic AX mutation. Re-prove
         // that the retained element still belongs to the requested exact
         // window immediately before any cursor or AX work; a cache hit alone
         // is not delivery proof after a window lifecycle or Space change.
-        let _mutation_lease = match super::gate_background_window_action(
+        let mutation_lease = match super::gate_background_window_action(
             pid,
             window_id,
             Some(element_ptr),
@@ -235,12 +251,20 @@ impl Tool for SetValueTool {
         }
 
         let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
-        let center_ptr = element_ptr as usize;
-        if let Ok(Some((screen_x, screen_y))) = tokio::task::spawn_blocking(move || unsafe {
-            crate::ax::bindings::element_screen_center(center_ptr as AXUIElementRef)
+        let (element_guard, center) = match tokio::task::spawn_blocking(move || unsafe {
+            let center = crate::ax::bindings::element_screen_center(
+                element_guard.as_ptr() as AXUIElementRef
+            );
+            (element_guard, center)
         })
         .await
         {
+            Ok(result) => result,
+            Err(error) => {
+                return ToolResult::error(format!("set_value target read failed: {error}"))
+            }
+        };
+        if let Some((screen_x, screen_y)) = center {
             crate::cursor::overlay::send_command(
                 cursor_key.clone(),
                 cursor_overlay::OverlayCommand::PinAbove(window_id as u64),
@@ -265,6 +289,18 @@ impl Tool for SetValueTool {
         // AXValue writes on popups / sliders can cause reflex activations
         // in Chromium-based apps; the AXPopUpButton path also AXPresses a
         // child option which can trigger app activation in some setups.
+        // Cursor animation and AX reads can outlive the observation. Recheck the
+        // exact destination under the same lease before the actual mutation.
+        if let Err(error) = mutation_lease
+            .gate_again(
+                window_id,
+                Some(element_ptr),
+                cua_driver_core::background_input::BackgroundAction::AxSemantic,
+            )
+            .await
+        {
+            return error;
+        }
         let prior_front = apps::frontmost_pid();
         let snapshot = WindowChangeDetector::snapshot(prior_front);
 
@@ -274,7 +310,15 @@ impl Tool for SetValueTool {
             "set_value.AXValue",
             || async move {
                 tokio::task::spawn_blocking(move || {
-                    set_value_blocking(element_ptr, element_index, pid, window_id, &value)
+                    let _lease = mutation_lease;
+                    set_value_blocking(
+                        element_guard.as_ptr(),
+                        element_index,
+                        pid,
+                        window_id,
+                        &value,
+                        ax_echo_surface,
+                    )
                 })
                 .await
             },
@@ -397,10 +441,12 @@ fn set_value_blocking(
     pid: i32,
     window_id: u32,
     value: &str,
+    ax_echo_surface: bool,
 ) -> anyhow::Result<SetValueOutcome> {
     let element = element_ptr as AXUIElementRef;
 
-    let role = unsafe { copy_string_attr(element, "AXRole") }.unwrap_or_default();
+    let role = unsafe { copy_string_attr(element, "AXRole") }
+        .ok_or_else(|| anyhow::anyhow!("not_settable: cannot determine the control role"))?;
 
     if role == "AXPopUpButton" {
         let element_title = unsafe { copy_string_attr(element, "AXTitle") }.unwrap_or_default();
@@ -424,63 +470,41 @@ fn set_value_blocking(
         {
             anyhow::bail!("not_settable: this control does not permit replacing AXValue");
         }
-        // Default path: write AXValue directly. Numeric controls (AXSlider /
-        // AXStepper) reject a CFString with -25201 and need a CFNumber; text
-        // fields take a CFString. Try numeric first when the value parses as a
-        // number, then fall back to a string write.
-        // Numeric target carried through so we can step toward it if the
-        // direct writes are rejected (SwiftUI AXSlider rejects every AXValue
-        // write with -25200 yet exposes a readable AXValue + increment/decrement
-        // actions).
-        let numeric_target = value.trim().parse::<f64>().ok();
+        // A date is one value. Do not focus or type into its children: even a
+        // successful write to one segment cannot prove the whole date changed.
+        // Text inputs likewise must preserve leading zeros and exact spelling.
         let has_text_range =
             role == "AXIncrementor" && unsafe { super::select_text::read_range(element) }.is_some();
-        let prefer_string = prefers_string_ax_value(&role, has_text_range);
-        // Read the value before writing so an unchanged field can be reported as
-        // idempotent rather than silently indistinguishable from a fresh write.
+        let numeric_target = numeric_ax_target(&role, has_text_range, value);
         let before = unsafe { copy_string_attr(element, "AXValue") };
-        let err = if prefer_string {
-            let e = unsafe { set_string_attr(element, "AXValue", value) };
-            if e == kAXErrorSuccess {
-                e
-            } else if let Some(n) = numeric_target {
-                unsafe { set_number_attr(element, "AXValue", n) }
-            } else {
-                e
-            }
-        } else {
-            match numeric_target {
-                Some(n) => {
-                    let e = unsafe { set_number_attr(element, "AXValue", n) };
-                    if e == kAXErrorSuccess {
-                        e
-                    } else {
-                        unsafe { set_string_attr(element, "AXValue", value) }
-                    }
+        let err = match numeric_target {
+            Some(n) => {
+                let e = unsafe { set_number_attr(element, "AXValue", n) };
+                if e == kAXErrorSuccess {
+                    e
+                } else {
+                    unsafe { set_string_attr(element, "AXValue", value) }
                 }
-                None => unsafe { set_string_attr(element, "AXValue", value) },
             }
+            None => unsafe { set_string_attr(element, "AXValue", value) },
         };
         if err == kAXErrorSuccess {
             let mut after = unsafe { copy_string_attr(element, "AXValue") };
-            let (mut verified, mut changed) = classify_write(
-                before.as_deref(),
-                after.as_deref(),
-                value,
-                numeric_target.is_some(),
-            );
+            let classify = |after: Option<&str>| {
+                if role == "AXDateField" {
+                    classify_date_write(before.as_deref(), after, value)
+                } else {
+                    classify_write(before.as_deref(), after, value, numeric_target.is_some())
+                }
+            };
+            let (mut verified, mut changed) = classify(after.as_deref());
             // Electron/Web inputs often commit AXValue asynchronously on the next
             // render tick; poll briefly before reporting write_not_applied.
             if verified == Some(false) {
                 for _ in 0..5 {
                     std::thread::sleep(std::time::Duration::from_millis(40));
                     after = unsafe { copy_string_attr(element, "AXValue") };
-                    let next = classify_write(
-                        before.as_deref(),
-                        after.as_deref(),
-                        value,
-                        numeric_target.is_some(),
-                    );
+                    let next = classify(after.as_deref());
                     verified = next.0;
                     changed = next.1;
                     if verified != Some(false) {
@@ -492,6 +516,7 @@ fn set_value_blocking(
                 anyhow::bail!("write_not_applied: replacing AXValue did not match value readback; observe before retrying");
             }
             if verified == Some(true)
+                && !ax_echo_surface
                 && changed == Some(true)
                 && matches!(role.as_str(), "AXTextArea" | "AXTextField")
                 && unsafe { crate::document_edit::ensure_marked_after_ax_write(pid, element, true) }
@@ -540,8 +565,76 @@ fn set_value_blocking(
 fn prefers_string_ax_value(role: &str, has_text_selection_range: bool) -> bool {
     matches!(
         role,
-        "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox"
+        "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox" | "AXDateField"
     ) || (role == "AXIncrementor" && has_text_selection_range)
+}
+
+fn numeric_ax_target(role: &str, has_text_selection_range: bool, value: &str) -> Option<f64> {
+    if prefers_string_ax_value(role, has_text_selection_range) {
+        return None;
+    }
+    value.trim().parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
+// Only normalize separators in an unambiguous year-first date or local
+// date/time. Never infer month/day order, ignore seconds or convert time zones.
+fn normalized_date(value: &str) -> Option<(u32, u32, u32, Option<(u32, u32)>)> {
+    let (date, time) = match value.split_once(['T', ' ']) {
+        Some((date, time)) => {
+            let (hour, minute) = time.split_once(':')?;
+            let hour = date_digits(hour, 2)?;
+            let minute = date_digits(minute, 2)?;
+            if hour > 23 || minute > 59 {
+                return None;
+            }
+            (date, Some((hour, minute)))
+        }
+        None => (value, None),
+    };
+    let separator = if date.contains('-') { '-' } else { '/' };
+    let mut parts = date.split(separator);
+    let year = date_digits(parts.next()?, 4)?;
+    let month = date_digits(parts.next()?, 2)?;
+    let day = date_digits(parts.next()?, 2)?;
+    if year == 0 || parts.next().is_some() {
+        return None;
+    }
+    let last_day = match month {
+        2 if year.is_multiple_of(400) || (year.is_multiple_of(4) && !year.is_multiple_of(100)) => {
+            29
+        }
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return None,
+    };
+    (1..=last_day)
+        .contains(&day)
+        .then_some((year, month, day, time))
+}
+
+fn date_digits(part: &str, width: usize) -> Option<u32> {
+    if part.len() != width || !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    part.parse().ok()
+}
+
+fn classify_date_write(
+    before: Option<&str>,
+    after: Option<&str>,
+    requested: &str,
+) -> (Option<bool>, Option<bool>) {
+    let Some(after) = after else {
+        return (None, None);
+    };
+    let date = normalized_date(after);
+    let matches =
+        |other: &str| after == other || (date.is_some() && date == normalized_date(other));
+    (
+        Some(matches(requested)),
+        before.map(|prior| !matches(prior)),
+    )
 }
 
 /// Decide what a post-write AXValue read proves.
@@ -1218,5 +1311,45 @@ mod tests {
         assert!(!prefers_string_ax_value("AXIncrementor", false));
         assert!(!prefers_string_ax_value("AXSlider", false));
         assert!(!prefers_string_ax_value("AXStepper", false));
+    }
+    #[test]
+    fn text_and_dates_never_take_numeric_or_stepping_fallbacks() {
+        use super::numeric_ax_target;
+        assert_eq!(numeric_ax_target("AXTextField", false, "007"), None);
+        assert_eq!(numeric_ax_target("AXDateField", false, "2026"), None);
+        assert_eq!(numeric_ax_target("AXIncrementor", true, "007"), None);
+        assert_eq!(numeric_ax_target("AXSlider", false, "25"), Some(25.0));
+        assert_eq!(numeric_ax_target("AXSlider", false, "inf"), None);
+    }
+
+    #[test]
+    fn date_readback_requires_a_matching_complete_parent_value() {
+        use super::classify_date_write;
+        let request = "2024-02-29T16:05";
+        assert_eq!(
+            classify_date_write(Some(request), Some("2024/02/29 16:05"), request),
+            (Some(true), Some(false))
+        );
+        assert_eq!(classify_date_write(None, None, request), (None, None));
+        for mismatch in [
+            "2024-02-29",
+            "02/29/2024 16:05",
+            "2024-02-29T04:05",
+            "2024-02-29T16:05:03",
+            "2024-02-29T16:05Z",
+        ] {
+            assert_eq!(
+                classify_date_write(None, Some(mismatch), request),
+                (Some(false), None)
+            );
+        }
+        for invalid in [
+            "2100-02-29",
+            "2024-04-31",
+            "2024-03-25T24:00",
+            "2024-03-25T23:60",
+        ] {
+            assert!(super::normalized_date(invalid).is_none());
+        }
     }
 }

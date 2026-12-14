@@ -39,6 +39,7 @@ const CANCEL_GRACE_MS = 5_000;
 const TERMINATE_GRACE_MS = 2500;
 const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 const MAX_RAW_TEXT_BYTES = 16 * 1024 * 1024;
+const MAX_SPILL_FILES = 8;
 const MAX_RAW_TEXT_EVENTS = 128 * 1024;
 const MAX_RAW_IMAGES = 64;
 const MAX_RAW_IMAGE_CHARS = 128 * 1024 * 1024;
@@ -174,7 +175,12 @@ function safeErrorMessage(error: unknown): string {
 }
 
 function createKernelEnv(): NodeJS.ProcessEnv {
-  return normalizePathEnvForWindows({ ...process.env });
+  const env = normalizePathEnvForWindows({ ...process.env });
+  if (process.platform === 'darwin' && env['PATH'] === undefined) {
+    env['PATH'] =
+      '/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin';
+  }
+  return env;
 }
 
 export class NodeReplKernelManager {
@@ -189,6 +195,7 @@ export class NodeReplKernelManager {
   private disposed = false;
   private disposal: Promise<void> | undefined;
   private sessionTmpDir: string | null = null;
+  private readonly spillFiles = new Set<string>();
   private pendingReady: PendingReady | null = null;
   private readonly pendingAddRoot = new Map<
     string,
@@ -231,6 +238,55 @@ export class NodeReplKernelManager {
 
   getSessionTmpDir(): string | null {
     return this.sessionTmpDir;
+  }
+
+  saveOutput(parts: string[], generation: number): string | undefined {
+    const dir = this.sessionTmpDir;
+    if (!dir || this.disposed || generation !== this.generation) return;
+    // Metadata and rendered prefixes are not counted by the raw text limit.
+    let bytes = 0;
+    for (const part of parts) {
+      bytes += Buffer.byteLength(part);
+      if (bytes > MAX_RAW_TEXT_BYTES) return;
+    }
+    if (!bytes) return;
+    const file = path.join(dir, `output-${randomUUID()}.txt`);
+    try {
+      if (!fs.lstatSync(dir).isDirectory() || fs.realpathSync(dir) !== dir)
+        return;
+      this.trimSpills(MAX_SPILL_FILES - 1);
+      if (this.spillFiles.size >= MAX_SPILL_FILES) return;
+      const fd = fs.openSync(file, 'wx', 0o600);
+      this.spillFiles.add(file);
+      try {
+        fs.writeFileSync(fd, parts.join(''), 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      return file;
+    } catch {
+      // Only remove a partial file if we created it exclusively.
+      if (this.spillFiles.has(file)) this.removeSpill(file);
+      return;
+    }
+  }
+
+  private trimSpills(keep: number): void {
+    for (const file of this.spillFiles) {
+      if (this.spillFiles.size <= keep) break;
+      this.removeSpill(file);
+    }
+  }
+
+  private removeSpill(file: string): void {
+    const dir = this.sessionTmpDir;
+    try {
+      if (!dir || fs.realpathSync(dir) !== dir) return;
+      fs.rmSync(file, { force: true });
+      this.spillFiles.delete(file);
+    } catch {
+      // Locked files still count toward the limit and are retried later.
+    }
   }
 
   isDisposed(): boolean {
@@ -570,6 +626,7 @@ export class NodeReplKernelManager {
     if (handle) {
       await this.terminateHandle(handle);
     }
+    this.trimSpills(0);
     debugLogger.debug(`[node-repl] reset (generation=${this.generation})`);
   }
 
@@ -1196,6 +1253,7 @@ export class NodeReplKernelManager {
       );
     }
     this.sessionTmpDir = null;
+    this.spillFiles.clear();
   }
 
   private hostOutcome(

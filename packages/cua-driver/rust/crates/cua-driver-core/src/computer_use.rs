@@ -27,6 +27,7 @@ const MAX_SPILL_FILES_PER_SESSION: usize = 8;
 enum TextBudget {
     Bytes(usize),
     Chars(usize),
+    Unlimited,
 }
 
 impl TextBudget {
@@ -34,12 +35,14 @@ impl TextBudget {
         match self {
             Self::Bytes(_) => line.len() + 1,
             Self::Chars(_) => line.chars().count() + 1,
+            Self::Unlimited => 0,
         }
     }
 
     fn limit(self) -> usize {
         match self {
             Self::Bytes(n) | Self::Chars(n) => n,
+            Self::Unlimited => usize::MAX,
         }
     }
 }
@@ -836,6 +839,10 @@ impl AppState {
             all_lines.push(rendered);
         }
 
+        if matches!(budget, TextBudget::Unlimited) {
+            return (all_lines.join("\n"), None);
+        }
+
         let reserve = 220;
         let cap = budget.limit().saturating_sub(reserve);
         let mut used = 0usize;
@@ -974,18 +981,34 @@ impl ComputerUseRuntime {
             }
             Box::pin(registry.invoke_computer_use_native(name, input))
         };
-        let apps = checked(call("list_apps", json!({})).await, false)?;
-        let apps = apps
-            .structured_content
-            .as_ref()
-            .and_then(|value| value.get("apps"))
-            .ok_or_else(|| {
-                error(
-                    "app_not_found",
-                    "The driver returned no application inventory.",
-                    false,
-                )
-            })?;
+        let list_apps = |running_only: bool| {
+            let result = call(
+                "list_apps",
+                if running_only {
+                    json!({"running_only":true})
+                } else {
+                    json!({})
+                },
+            );
+            async move {
+                checked(result.await, false)?
+                    .structured_content
+                    .and_then(|mut value| {
+                        value
+                            .get_mut("apps")
+                            .filter(|apps| apps.is_array())
+                            .map(Value::take)
+                    })
+                    .ok_or_else(|| {
+                        error(
+                            "app_not_found",
+                            "The driver returned no application inventory.",
+                            false,
+                        )
+                    })
+            }
+        };
+        let mut apps = list_apps(name != "get_state").await?;
         if name == "get_state" {
             let inventory = checked(call("list_windows", json!({})).await, false)?;
             let raw_apps = apps.as_array().into_iter().flatten().collect::<Vec<_>>();
@@ -1060,16 +1083,25 @@ impl ComputerUseRuntime {
                 })
                 .collect::<Vec<_>>();
             let inventory = json!({"windows":windows,"apps":apps});
-            return Ok(
-                ToolResult::text(serde_json::to_string(&inventory).unwrap())
-                    .with_structured(inventory),
-            );
+            return Ok(ToolResult::text(serde_json::to_string(&inventory).unwrap())
+                .with_structured(inventory));
         }
         let selector = args
             .get("app")
             .and_then(Value::as_str)
             .ok_or_else(|| error("app_not_found", "Provide an application selector.", false))?;
-        let mut app = match resolve_app(apps, selector) {
+        // A stopped app or a launcher alias must take precedence over an
+        // unrelated window whose title happens to match the selector.
+        let mut resolved = resolve_app(&apps, selector);
+        if resolved.as_ref().is_err_and(|err| {
+            err.structured_content
+                .as_ref()
+                .is_some_and(|v| v["code"] == "app_not_found")
+        }) {
+            apps = list_apps(false).await?;
+            resolved = resolve_app(&apps, selector);
+        }
+        let mut app = match resolved {
             Ok(found) => found,
             Err(err)
                 if matches!(
@@ -1119,10 +1151,7 @@ impl ComputerUseRuntime {
                 } else {
                     None
                 };
-                match resolved_by_title {
-                    Some(found) => found,
-                    None => return Err(err),
-                }
+                resolved_by_title.ok_or(err)?
             }
             Err(err) => return Err(err),
         };
@@ -1161,15 +1190,7 @@ impl ComputerUseRuntime {
             );
             checked(call("launch_app", input).await, true)?;
             launched = true;
-            let apps = checked(call("list_apps", json!({"running_only":true})).await, false)?;
-            app = resolve_app(
-                &apps
-                    .structured_content
-                    .as_ref()
-                    .map(|value| value["apps"].clone())
-                    .unwrap_or(Value::Null),
-                selector,
-            )?;
+            app = resolve_app(&list_apps(true).await?, selector)?;
         }
         let pid = app["pid"]
             .as_u64()
@@ -1197,7 +1218,13 @@ impl ComputerUseRuntime {
             None
         };
         if let Some(action) = had_action {
-            let deadline = action + std::time::Duration::from_millis(400);
+            // UIA and AT-SPI may publish the replacement window later than AX.
+            let (limit_ms, quiet_polls, min_ms) = if cfg!(target_os = "macos") {
+                (250, 1, 100)
+            } else {
+                (400, 2, 200)
+            };
+            let deadline = action + Duration::from_millis(limit_ms);
             let mut quiet = 0;
             while std::time::Instant::now() < deadline {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -1211,7 +1238,7 @@ impl ComputerUseRuntime {
                     quiet = 0;
                 }
                 windows = next;
-                if quiet >= 2 && action.elapsed() >= std::time::Duration::from_millis(200) {
+                if quiet >= quiet_polls && action.elapsed() >= Duration::from_millis(min_ms) {
                     break;
                 }
             }
@@ -1261,6 +1288,10 @@ impl ComputerUseRuntime {
                     ));
                 }
                 TextBudget::Chars(explicit as usize)
+            } else if !deliver {
+                // Hidden reads stay in the caller's memory. Native capture
+                // limits still apply; only inline text truncation is skipped.
+                TextBudget::Unlimited
             } else {
                 TextBudget::Bytes(DEFAULT_INLINE_TEXT_BYTES)
             };
@@ -1292,12 +1323,24 @@ impl ComputerUseRuntime {
                 && !screenshot_only
                 && name != "get_app"
                 && observed.structured_content.as_ref().is_some_and(|s| {
-                    s["observation_revision"]["mode"].as_str() == Some("no_change")
-                        || s["capture_complete"] == false
+                    let no_change = s["observation_revision"]["mode"].as_str() == Some("no_change");
+                    let partial_ax = cfg!(target_os = "macos")
+                        && s["observation_nodes"]
+                            .as_array()
+                            .is_some_and(|nodes| !nodes.is_empty());
+                    no_change || (s["capture_complete"] == false && !partial_ax)
                 });
             if needs_action_settle {
-                for delay_ms in [150_u64, 250, 350] {
-                    if cancel.as_ref().is_some_and(wait::Cancellation::is_cancelled) {
+                let retries: &[u64] = if cfg!(target_os = "macos") {
+                    &[150]
+                } else {
+                    &[150, 250, 350]
+                };
+                for &delay_ms in retries {
+                    if cancel
+                        .as_ref()
+                        .is_some_and(wait::Cancellation::is_cancelled)
+                    {
                         break;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
@@ -1712,8 +1755,16 @@ impl ComputerUseRuntime {
             .action_record
             .as_ref()
             .is_some_and(|record| record.effect == crate::action_record::ActionEffect::Confirmed);
+        // An AX echo on a web surface is not independent confirmation.
+        // Do not turn an explicit native trust refusal into a confirmed write.
+        let native_set_value_readback = name == "set_value"
+            && result.structured_content.as_ref().is_some_and(|v| {
+                v["path"] == "ax"
+                    && (v["verified"] == true || v["escalation"]["recommended"] == "px")
+            });
         let readback = if result.is_error != Some(true)
             && !confirmed
+            && !native_set_value_readback
             && before["readback_timed_out"] != true
         {
             if let (Some(read), Some(expected)) = (&read_input, &expected) {
@@ -2001,6 +2052,9 @@ mod tests {
                         "name":"Fixture", "bundle_id":"org.qwen.fixture", "launch_path":"/Applications/Fixture.app", "pid":42,"running":true,
                     })];
                     apps.extend(self.fixture.extra_apps.lock().unwrap().iter().cloned());
+                    if args["running_only"] == true {
+                        apps.retain(|app| app["running"] == true);
+                    }
                     ToolResult::text("").with_structured(json!({"apps":apps}))
                 }
                 "list_windows" => {
@@ -2228,6 +2282,74 @@ mod tests {
         // Runtime drop cleans up the spilled snapshot directory automatically.
         drop(registry);
         assert!(!std::path::Path::new(&spill_path).exists());
+    }
+
+    #[tokio::test]
+    async fn live_lookup_avoids_full_inventory_and_stopped_app_beats_matching_title() {
+        let (registry, fixture, context) = setup();
+        let live = call(
+            &registry,
+            context.clone(),
+            "get_app",
+            json!({"app":"Fixture"}),
+            "inventory",
+        )
+        .await;
+        assert_ne!(live.is_error, Some(true));
+        fixture.extra_apps.lock().unwrap().push(json!({"name":"Fixture window", "bundle_id":"org.example.stopped", "running":false, "pid":0}));
+        let stopped = call(
+            &registry,
+            context,
+            "get_ax_state",
+            json!({"app":"Fixture window"}),
+            "inventory",
+        )
+        .await;
+        let result = stopped.structured_content.unwrap();
+        assert_eq!(result["code"], "app_not_running");
+        assert_eq!(result["sent"], false);
+        let calls = fixture.calls.lock().unwrap();
+        let queries: Vec<_> = calls
+            .iter()
+            .filter(|(tool, _)| tool == "list_apps")
+            .map(|(_, args)| args["running_only"] == true)
+            .collect();
+        assert_eq!(queries, [true, true, false]);
+        assert!(!calls.iter().any(|(tool, _)| tool == "launch_app"));
+    }
+
+    #[tokio::test]
+    async fn hidden_js_read_without_explicit_budget_returns_full_ax_without_spill() {
+        let (mut registry, fixture, context) = setup();
+        registry.enable_programmatic_computer_use();
+        let huge = format!("[100] StaticText \"{}\"", "界".repeat(20_000));
+        *fixture.tree_text.lock().unwrap() = Some(huge);
+        let hidden = call(
+            &registry,
+            context.clone(),
+            "get_ax_state",
+            json!({"app":"Fixture", "deliver":false}),
+            "hidden-full",
+        )
+        .await;
+        let hidden_text = text(&hidden);
+        assert!(hidden_text.contains(&"界".repeat(20_000)));
+        assert!(!hidden_text.contains("Text truncated."));
+        assert!(hidden
+            .structured_content
+            .as_ref()
+            .and_then(|v| v["full_ax_path"].as_str())
+            .is_none());
+        let bounded = call(
+            &registry,
+            context,
+            "get_ax_state",
+            json!({"app":"Fixture", "deliver":false, "max_text_chars":512}),
+            "hidden-full",
+        )
+        .await;
+        assert!(text(&bounded).contains("Text truncated."));
+        assert!(bounded.structured_content.unwrap()["full_ax_path"].is_string());
     }
 
     #[tokio::test]
