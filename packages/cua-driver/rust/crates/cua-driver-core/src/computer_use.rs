@@ -756,15 +756,200 @@ fn resolve_app(apps: &Value, selector: &str) -> Result<Value, ToolResult> {
     }
 }
 
+fn normalize_window_selector(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut prev_space = true;
+    for ch in value.chars() {
+        if matches!(ch, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}') {
+            continue;
+        }
+        let mapped = match ch {
+            '\u{2014}' | '\u{2013}' | '\u{2212}' | '\u{00B7}' => '-',
+            c if c.is_whitespace() => ' ',
+            c => c,
+        };
+        if mapped == ' ' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            for lower in mapped.to_lowercase() {
+                out.push(lower);
+            }
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn canonical_app_for_pid(apps: &Value, pid: u64) -> Option<Value> {
+    let candidates: Vec<&Value> = apps
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|app| app["pid"].as_u64() == Some(pid))
+        .collect();
+    match candidates.as_slice() {
+        [] => None,
+        [app] => Some((*app).clone()),
+        many => {
+            let running: Vec<&&Value> = many.iter().filter(|a| a["running"] == true).collect();
+            let pool: Vec<&Value> = if running.is_empty() {
+                many.to_vec()
+            } else {
+                running.into_iter().copied().collect()
+            };
+            if pool.len() == 1 {
+                return Some(pool[0].clone());
+            }
+            let first_id = identity(pool[0]);
+            if pool
+                .iter()
+                .all(|a| identity(a).eq_ignore_ascii_case(&first_id))
+            {
+                let chosen = pool
+                    .iter()
+                    .find(|a| a["active"] == true)
+                    .copied()
+                    .unwrap_or(pool[0]);
+                Some(chosen.clone())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn resolve_window_by_title(
+    apps: &Value,
+    windows: &Value,
+    selector: &str,
+) -> Option<(Value, Option<u64>)> {
+    let needle = normalize_window_selector(selector);
+    if needle.is_empty() {
+        return None;
+    }
+    let window_list = windows.as_array()?;
+    let mut exact_matches: Vec<(&Value, u64, Value)> = Vec::new();
+    let mut segment_matches: Vec<(&Value, u64, Value)> = Vec::new();
+    for w in window_list {
+        let Some(raw_title) = w["title"].as_str().map(str::trim).filter(|t| !t.is_empty()) else {
+            continue;
+        };
+        let Some(pid) = w["pid"].as_u64().filter(|p| *p > 0) else {
+            continue;
+        };
+        let app = canonical_app_for_pid(apps, pid).unwrap_or_else(|| {
+            let fallback_name = w["app_name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(raw_title);
+            json!({
+                "name": fallback_name,
+                "bundle_id": format!("{fallback_name}#pid:{pid}"),
+                "pid": pid,
+                "running": true,
+            })
+        });
+        let norm_title = normalize_window_selector(raw_title);
+        let app_name = app["name"].as_str().unwrap_or_default();
+        let app_id = identity(&app);
+        let matches_header = (!app_name.is_empty()
+            && normalize_window_selector(&format!("{app_name} - {raw_title}")) == needle)
+            || (!app_id.is_empty()
+                && normalize_window_selector(&format!("{app_id} - {raw_title}")) == needle);
+        if norm_title == needle || matches_header {
+            exact_matches.push((w, pid, app));
+        } else if norm_title.split(" - ").any(|seg| seg.trim() == needle) {
+            segment_matches.push((w, pid, app));
+        }
+    }
+    let chosen_matches = if !exact_matches.is_empty() {
+        exact_matches
+    } else {
+        segment_matches
+    };
+    if chosen_matches.is_empty() {
+        return None;
+    }
+    let matched_pids: HashSet<u64> = chosen_matches.iter().map(|(_, pid, _)| *pid).collect();
+    if matched_pids.len() != 1 {
+        return None;
+    }
+    let matched_app = chosen_matches[0].2.clone();
+    let mut matched_wids: Vec<u64> = chosen_matches
+        .iter()
+        .filter_map(|(w, _, _)| w["window_id"].as_u64())
+        .collect();
+    matched_wids.sort_unstable();
+    matched_wids.dedup();
+    let preferred_wid = if matched_wids.len() == 1 {
+        Some(matched_wids[0])
+    } else {
+        None
+    };
+    Some((matched_app, preferred_wid))
+}
+
+fn parse_window_qualified_selector(selector: &str) -> Option<(&str, u64)> {
+    let (base, wid_str) = selector.rsplit_once("#window:")?;
+    if base.trim().is_empty() {
+        return None;
+    }
+    let wid = wid_str.parse::<u64>().ok().filter(|w| *w > 0)?;
+    Some((base, wid))
+}
+
+fn parse_pid_qualified_selector(selector: &str) -> Option<(&str, u64)> {
+    let (name, pid_str) = selector.rsplit_once("#pid:")?;
+    if name.trim().is_empty() {
+        return None;
+    }
+    let pid = pid_str.parse::<u64>().ok().filter(|p| *p > 0)?;
+    Some((name, pid))
+}
+
 impl AppState {
-    fn select_window(&mut self, pid: u64, windows: &Value) -> Result<Value, ToolResult> {
-        let selected = windows
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|window| window["is_app_target"] == true)
-            .collect::<Vec<_>>();
-        let [window] = selected.as_slice() else {
+    fn select_window(
+        &mut self,
+        pid: u64,
+        windows: &Value,
+        preferred_window_id: Option<u64>,
+    ) -> Result<Value, ToolResult> {
+        let all_windows: Vec<&Value> = windows.as_array().into_iter().flatten().collect();
+        let chosen: Option<&Value> = if let Some(pref_wid) = preferred_window_id {
+            all_windows
+                .iter()
+                .copied()
+                .find(|window| window["window_id"].as_u64() == Some(pref_wid))
+        } else {
+            let selected: Vec<&Value> = all_windows
+                .iter()
+                .copied()
+                .filter(|window| window["is_app_target"] == true)
+                .collect();
+            match selected.as_slice() {
+                [window] => Some(*window),
+                [] => self.window.and_then(|(prev_pid, prev_wid)| {
+                    (prev_pid == pid)
+                        .then(|| {
+                            all_windows.iter().copied().find(|window| {
+                                window["window_id"].as_u64() == Some(prev_wid)
+                                    && window["is_on_screen"] != false
+                                    && window["minimized"] != true
+                            })
+                        })
+                        .flatten()
+                }),
+                _ => None,
+            }
+        };
+        let Some(window) = chosen else {
             self.invalidate();
             return Err(error(
                 "window_not_found",
@@ -1090,70 +1275,78 @@ impl ComputerUseRuntime {
             .get("app")
             .and_then(Value::as_str)
             .ok_or_else(|| error("app_not_found", "Provide an application selector.", false))?;
-        // A stopped app or a launcher alias must take precedence over an
-        // unrelated window whose title happens to match the selector.
-        let mut resolved = resolve_app(&apps, selector);
-        if resolved.as_ref().is_err_and(|err| {
-            err.structured_content
-                .as_ref()
-                .is_some_and(|v| v["code"] == "app_not_found")
-        }) {
-            apps = list_apps(false).await?;
-            resolved = resolve_app(&apps, selector);
-        }
-        let mut app = match resolved {
-            Ok(found) => found,
-            Err(err)
-                if matches!(
-                    err.structured_content
-                        .as_ref()
-                        .and_then(|v| v.get("code"))
-                        .and_then(Value::as_str),
-                    Some("app_not_found" | "app_ambiguous")
-                ) =>
-            {
-                // Fallback: if selector uniquely matches a running window title
-                // (e.g. "AppName · Workspace"), resolve to that window's owning app.
-                let needle = selector.trim().to_lowercase();
-                let resolved_by_title = if !needle.is_empty() {
-                    if let Ok(inv) = checked(call("list_windows", json!({})).await, false) {
-                        let matched_pids: HashSet<u64> = inv
-                            .structured_content
+        let (mut app, preferred_window_id) = if let Some((base_sel, wid)) =
+            parse_window_qualified_selector(selector)
+        {
+            let mut resolved = resolve_app(&apps, base_sel);
+            if resolved.as_ref().is_err_and(|err| {
+                err.structured_content
+                    .as_ref()
+                    .is_some_and(|v| v["code"] == "app_not_found")
+            }) {
+                apps = list_apps(false).await?;
+                resolved = resolve_app(&apps, base_sel);
+            }
+            let base_app = match resolved {
+                Ok(found) => found,
+                Err(err) => {
+                    if let Some((fallback_name, pid)) = parse_pid_qualified_selector(base_sel) {
+                        canonical_app_for_pid(&apps, pid).unwrap_or_else(|| {
+                            json!({
+                                "name": fallback_name,
+                                "bundle_id": base_sel,
+                                "pid": pid,
+                                "running": true,
+                            })
+                        })
+                    } else {
+                        return Err(err);
+                    }
+                }
+            };
+            (base_app, Some(wid))
+        } else {
+            // A stopped app or a launcher alias must take precedence over an
+            // unrelated window whose title happens to match the selector.
+            let mut resolved = resolve_app(&apps, selector);
+            if resolved.as_ref().is_err_and(|err| {
+                err.structured_content
+                    .as_ref()
+                    .is_some_and(|v| v["code"] == "app_not_found")
+            }) {
+                apps = list_apps(false).await?;
+                resolved = resolve_app(&apps, selector);
+            }
+            match resolved {
+                Ok(found) => (found, None),
+                Err(err)
+                    if matches!(
+                        err.structured_content
                             .as_ref()
-                            .and_then(|v| v["windows"].as_array())
-                            .into_iter()
-                            .flatten()
-                            .filter(|w| {
-                                w["title"]
-                                    .as_str()
-                                    .is_some_and(|t| t.trim().to_lowercase() == needle)
-                            })
-                            .filter_map(|w| w["pid"].as_u64())
-                            .collect();
-                        let matched_apps: Vec<&Value> = apps
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter(|a| {
-                                a["pid"]
-                                    .as_u64()
-                                    .is_some_and(|p| matched_pids.contains(&p))
-                            })
-                            .collect();
-                        if matched_apps.len() == 1 {
-                            Some(matched_apps[0].clone())
+                            .and_then(|v| v.get("code"))
+                            .and_then(Value::as_str),
+                        Some("app_not_found" | "app_ambiguous")
+                    ) =>
+                {
+                    // Fallback: if selector uniquely matches a running window title
+                    // (including "<App> — <Title>" headers or unambiguous document
+                    // titles on a multi-window single-process app), bind directly to
+                    // that window and owning app.
+                    let resolved_by_title =
+                        if let Ok(inv) = checked(call("list_windows", json!({})).await, false) {
+                            let win_list = inv
+                                .structured_content
+                                .as_ref()
+                                .map(|v| v["windows"].clone())
+                                .unwrap_or(Value::Null);
+                            resolve_window_by_title(&apps, &win_list, selector)
                         } else {
                             None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                resolved_by_title.ok_or(err)?
+                        };
+                    resolved_by_title.ok_or(err)?
+                }
+                Err(err) => return Err(err),
             }
-            Err(err) => return Err(err),
         };
         let owner = crate::tool::current_dispatch_session_identity().ok_or_else(|| {
             error(
@@ -1163,11 +1356,15 @@ impl ComputerUseRuntime {
             )
         })?;
         let owner_session_id = owner.session_id.clone();
+        let state_key = match preferred_window_id {
+            Some(wid) => format!("{}#window:{wid}", identity(&app)),
+            None => identity(&app),
+        };
         let state = self
             .apps
             .lock()
             .unwrap()
-            .entry((owner, identity(&app)))
+            .entry((owner, state_key.clone()))
             .or_default()
             .clone();
         let mut state = state.lock().await;
@@ -1270,6 +1467,7 @@ impl ComputerUseRuntime {
                 .as_ref()
                 .map(|value| value["windows"].clone())
                 .unwrap_or(Value::Null),
+            preferred_window_id,
         )?;
         let (pid, mut window_id) = state.window.expect("selected window");
         if state.shot.is_some_and(|shot| !shot.matches(&window)) {
@@ -1355,6 +1553,7 @@ impl ComputerUseRuntime {
                                 .as_ref()
                                 .map(|value| value["windows"].clone())
                                 .unwrap_or(Value::Null),
+                            preferred_window_id,
                         ) {
                             let (next_pid, next_wid) = state.window.expect("selected window");
                             if next_pid == pid && next_wid != window_id {
@@ -1391,7 +1590,9 @@ impl ComputerUseRuntime {
                 let settle_deadline =
                     std::time::Instant::now() + std::time::Duration::from_millis(2500);
                 while std::time::Instant::now() < settle_deadline
-                    && !cancel.as_ref().is_some_and(wait::Cancellation::is_cancelled)
+                    && !cancel
+                        .as_ref()
+                        .is_some_and(wait::Cancellation::is_cancelled)
                 {
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                     if let Ok(next_windows) = checked(
@@ -1405,6 +1606,7 @@ impl ComputerUseRuntime {
                                 .as_ref()
                                 .map(|value| value["windows"].clone())
                                 .unwrap_or(Value::Null),
+                            preferred_window_id,
                         ) {
                             let (next_pid, next_wid) = state.window.expect("selected window");
                             if next_pid == pid && next_wid != window_id {
@@ -1560,7 +1762,7 @@ impl ComputerUseRuntime {
             }
             let title = window["title"].as_str().unwrap_or_default();
             let mut metadata =
-                json!({"app":identity(&app),"name":app["name"],"window":title,"mode":mode});
+                json!({"app":state_key,"name":app["name"],"window":title,"mode":mode});
             if let Some(path) = &spilled_path {
                 metadata["full_ax_path"] = json!(path.display().to_string());
             }
@@ -3397,7 +3599,8 @@ mod tests {
                 "active": true
             }
         ]);
-        let resolved_by_name = resolve_app(&same_exe_apps, "ChatApp").expect("should pick active PID");
+        let resolved_by_name =
+            resolve_app(&same_exe_apps, "ChatApp").expect("should pick active PID");
         assert_eq!(resolved_by_name["pid"], 1002);
         let resolved_by_path = resolve_app(&same_exe_apps, "C:\\Program Files\\ChatApp\\chat.exe")
             .expect("should pick active PID by path");
@@ -3421,7 +3624,8 @@ mod tests {
                 "active": true
             }
         ]);
-        let err = resolve_app(&distinct_apps, "Editor").expect_err("distinct apps must stay ambiguous");
+        let err =
+            resolve_app(&distinct_apps, "Editor").expect_err("distinct apps must stay ambiguous");
         assert_eq!(
             err.structured_content
                 .as_ref()
@@ -3541,5 +3745,215 @@ mod tests {
 
         let mac_input = build_launch_app_input(&app, "Firefox", false, false);
         assert_eq!(mac_input, json!({"name": "/usr/bin/firefox"}));
+    }
+
+    #[test]
+    fn resolve_window_by_title_binds_specific_window_across_single_process_documents() {
+        let apps = json!([
+            {
+                "name": "soffice.bin",
+                "bundle_id": "soffice.bin",
+                "launch_path": "C:\\Program Files\\LibreOffice\\program\\soffice.bin",
+                "pid": 4200,
+                "running": true,
+                "active": true
+            },
+            {
+                "name": "Microsoft Edge",
+                "bundle_id": "msedge.exe",
+                "launch_path": "msedge.exe",
+                "pid": 5100,
+                "running": true,
+                "active": false
+            }
+        ]);
+        let windows = json!([
+            {
+                "pid": 4200,
+                "window_id": 101,
+                "title": "mesh_dfir_remediation_report.odt — LibreOffice Writer",
+                "is_app_target": true,
+                "is_on_screen": true,
+                "minimized": false
+            },
+            {
+                "pid": 4200,
+                "window_id": 102,
+                "title": "dfir_attribution_report.odt — LibreOffice Writer",
+                "is_app_target": false,
+                "is_on_screen": true,
+                "minimized": false
+            },
+            {
+                "pid": 5100,
+                "window_id": 201,
+                "title": "SOC Console - Profile 1 - Microsoft\u{200B} Edge",
+                "is_app_target": true,
+                "is_on_screen": true,
+                "minimized": false
+            },
+            {
+                "pid": 6300,
+                "window_id": 301,
+                "app_name": "pythonw.exe",
+                "title": "Commit_Dialog_Modal",
+                "is_app_target": true,
+                "is_on_screen": true,
+                "minimized": false
+            }
+        ]);
+
+        let (app, pref_wid) = resolve_window_by_title(
+            &apps,
+            &windows,
+            "dfir_attribution_report.odt - LibreOffice Writer",
+        )
+        .expect("should match second Writer document");
+        assert_eq!(app["pid"], 4200);
+        assert_eq!(pref_wid, Some(102));
+
+        let (_, header_wid) = resolve_window_by_title(
+            &apps,
+            &windows,
+            "soffice.bin — dfir_attribution_report.odt — LibreOffice Writer",
+        )
+        .expect("should match driver header string");
+        assert_eq!(header_wid, Some(102));
+
+        let (_, doc_wid) =
+            resolve_window_by_title(&apps, &windows, "dfir_attribution_report.odt").unwrap();
+        assert_eq!(doc_wid, Some(102));
+        let (_, shared_suffix_wid) =
+            resolve_window_by_title(&apps, &windows, "LibreOffice Writer").unwrap();
+        assert_eq!(shared_suffix_wid, None);
+
+        let (edge_app, edge_wid) =
+            resolve_window_by_title(&apps, &windows, "SOC Console - Profile 1 - Microsoft Edge")
+                .expect("should match Edge window despite U+200B");
+        assert_eq!(edge_app["pid"], 5100);
+        assert_eq!(edge_wid, Some(201));
+
+        let (orphan_app, orphan_wid) =
+            resolve_window_by_title(&apps, &windows, "Commit_Dialog_Modal")
+                .expect("should resolve live window whose PID was omitted from list_apps");
+        assert_eq!(orphan_app["pid"], 6300);
+        assert_eq!(orphan_app["running"], true);
+        assert_eq!(orphan_wid, Some(301));
+
+        let mut state = AppState::default();
+        let selected = state
+            .select_window(4200, &windows, Some(102))
+            .expect("should select preferred window 102");
+        assert_eq!(selected["window_id"], 102);
+        assert_eq!(state.window, Some((4200, 102)));
+    }
+
+    #[tokio::test]
+    async fn multi_window_title_selectors_bind_sibling_window_and_isolate_app_state() {
+        let (registry, fixture, context) = setup();
+        fixture.extra_windows.lock().unwrap().push(json!({
+            "pid": 42,
+            "window_id": 99,
+            "title": "EMEA_Tariff_Schedule.xlsx — LibreOffice Calc",
+            "is_app_target": false,
+            "z_index": 0,
+            "bounds": {"width": 800, "height": 600}
+        }));
+
+        let sibling_obs = call(
+            &registry,
+            context.clone(),
+            "get_app",
+            json!({"app": "EMEA_Tariff_Schedule.xlsx - LibreOffice Calc"}),
+            "multi-win",
+        )
+        .await;
+        assert_ne!(sibling_obs.is_error, Some(true));
+        let sibling_handle = sibling_obs.structured_content.as_ref().unwrap()["app"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(sibling_handle, "/Applications/Fixture.app#window:99");
+        assert_eq!(
+            sibling_obs.structured_content.as_ref().unwrap()["window"],
+            "EMEA_Tariff_Schedule.xlsx — LibreOffice Calc"
+        );
+
+        let primary_obs = call(
+            &registry,
+            context.clone(),
+            "get_app",
+            json!({"app": "Fixture"}),
+            "multi-win",
+        )
+        .await;
+        assert_ne!(primary_obs.is_error, Some(true));
+        assert_eq!(
+            primary_obs.structured_content.as_ref().unwrap()["app"],
+            "/Applications/Fixture.app"
+        );
+        assert_eq!(
+            primary_obs.structured_content.as_ref().unwrap()["window"],
+            "Fixture window"
+        );
+
+        // Both the SDK's structured `app` handle ("org.qwen.fixture#window:99") and
+        // raw MCP title selectors preserve independent element IDs across windows.
+        let sdk_handle_click = call(
+            &registry,
+            context.clone(),
+            "click",
+            json!({"app": sibling_handle, "element": 1}),
+            "multi-win",
+        )
+        .await;
+        assert_ne!(sdk_handle_click.is_error, Some(true));
+
+        let title_click = call(
+            &registry,
+            context.clone(),
+            "click",
+            json!({"app": "EMEA_Tariff_Schedule.xlsx — LibreOffice Calc", "element": 1}),
+            "multi-win",
+        )
+        .await;
+        assert_ne!(title_click.is_error, Some(true));
+
+        let primary_click = call(
+            &registry,
+            context.clone(),
+            "click",
+            json!({"app": "Fixture", "element": 1}),
+            "multi-win",
+        )
+        .await;
+        assert_ne!(primary_click.is_error, Some(true));
+
+        // Closing the targeted sibling window fails closed instead of falling back
+        // to the remaining primary window.
+        fixture.extra_windows.lock().unwrap().clear();
+        let closed_click = call(
+            &registry,
+            context,
+            "click",
+            json!({"app": sibling_handle, "element": 1}),
+            "multi-win",
+        )
+        .await;
+        assert_eq!(closed_click.is_error, Some(true));
+        assert_eq!(
+            closed_click.structured_content.as_ref().unwrap()["code"],
+            "window_not_found"
+        );
+
+        let dispatched_clicks: Vec<u64> = fixture
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(tool, _)| tool == "click")
+            .filter_map(|(_, args)| args["window_id"].as_u64())
+            .collect();
+        assert_eq!(dispatched_clicks, vec![99, 99, 7]);
     }
 }
