@@ -4,10 +4,11 @@ Browser Use SDK and Chrome Native Messaging host, maintained in
 [Open Computer Use](https://github.com/QwenLM/open-computer-use). The public npm
 name remains `@qwen-code/browser-use`; this checkout contains version 0.33.0.
 
-The SDK runs with Node.js 22 or later on macOS/Linux and the
+The SDK runs with Node.js 22 or later on macOS, Linux and Windows with the
 [Chrome extension](../chrome-extension/README.md). It uses the exact
-`playwright-core` version pinned in this package. Native Host registration is
-not implemented on Windows.
+`playwright-core` version pinned in this package. On Windows, Native Host
+registration writes `host.cmd`, `com.qwen.browser_use.json` and per-user
+`HKCU` registry entries for Chrome, Chromium/Chrome for Testing and Edge.
 
 Most MCP hosts use the preloaded `cua` browser API through the
 [Node REPL server](../node-repl/README.md). Direct SDK consumers can import

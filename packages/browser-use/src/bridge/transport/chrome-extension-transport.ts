@@ -12,6 +12,7 @@ import {
   CHROME_BRIDGE_PROTOCOL_VERSION,
   CHROME_EXTENSION_IDS,
   CHROME_WEB_STORE_URL,
+  NATIVE_HOST_SUPPORTED_PLATFORMS,
   defaultChromeBridgeSocketPath,
   type BridgeEvent,
   type BridgeHello,
@@ -635,19 +636,17 @@ function disconnectedError(
 }
 
 /**
- * Installing or enabling the extension cannot help off macOS and Linux: no
+ * Installing or enabling the extension cannot help off supported platforms: no
  * Native Messaging host is ever registered there (native-host-installer.ts
- * accepts no other platform), so Chrome has nothing to spawn and the wait
- * always ends here. Say so instead of sending the user to the store.
+ * accepts only NATIVE_HOST_SUPPORTED_PLATFORMS), so Chrome has nothing to spawn
+ * and the wait always ends here. Say so instead of sending the user to the store.
  */
 export function disconnectedMessage(
   lastError: string,
   platform: NodeJS.Platform = process.platform,
 ): string {
-  if (platform !== 'darwin' && platform !== 'linux') {
-    const target =
-      platform === 'win32' ? 'Windows' : `this platform (${platform})`;
-    return `Qwen Chrome extension is not connected: Browser Use does not support ${target}, because its Native Messaging host is only registered on macOS and Linux. Run Qwen Code on macOS or Linux to use Browser Use. ${lastError}`;
+  if (!NATIVE_HOST_SUPPORTED_PLATFORMS.includes(platform)) {
+    return `Qwen Chrome extension is not connected: Browser Use does not support this platform (${platform}), because its Native Messaging host is only registered on macOS, Linux and Windows. Run on macOS, Linux or Windows to use Browser Use. ${lastError}`;
   }
   return `Qwen Chrome extension is not connected. Open Chrome and, in the profile you want to use, install the extension from ${CHROME_WEB_STORE_URL} or enable it at chrome://extensions, then retry. ${lastError}`;
 }

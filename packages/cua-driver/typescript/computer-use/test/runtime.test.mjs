@@ -93,6 +93,60 @@ test('browser facade returns repository handles unchanged, requires unique URLs,
   await assert.rejects(cua.getBrowser('Chrome'), /closed/);
 });
 
+test('browser facade gives actionable empty-inventory error and supports opt-out gating', async () => {
+  const written = [];
+  let loaded = 0;
+  const emptyModule = {
+    setupBrowserRuntime: async () => {
+      loaded++;
+      return { browsers: { list: async () => [], get: async () => { throw new Error('unexpected'); } } };
+    },
+    closeBrowserRuntime: async () => {},
+  };
+  const cuaEmpty = createCua({ write: (value) => written.push(value) }, { browserModule: emptyModule });
+  await assert.rejects(
+    cuaEmpty.getBrowser(),
+    (error) =>
+      error.message.includes('Available browsers: []') &&
+      error.message.includes('Qwen Chrome extension') &&
+      error.message.includes('createBrowserTab() cannot launch') &&
+      !error.message.includes('Select one exact browser ID or name'),
+  );
+  await assert.rejects(cuaEmpty.createBrowserTab(undefined, 'https://example.com'), /Available browsers: \[\]/);
+  assert.equal(loaded, 1);
+
+  const multiModule = {
+    setupBrowserRuntime: async () => ({
+      browsers: {
+        list: async () => [{ id: 'chrome:1', name: 'Chrome · Work' }, { id: 'chrome:2', name: 'Edge · Personal' }],
+        get: async () => { throw new Error('unexpected'); },
+      },
+    }),
+    closeBrowserRuntime: async () => {},
+  };
+  const cuaMulti = createCua({ write() {} }, { browserModule: multiModule });
+  await assert.rejects(cuaMulti.getBrowser(), /Select one exact browser ID or name\. Available browsers:/);
+
+  let disabledLoads = 0;
+  const cuaDisabled = createCua(
+    { write: (value) => written.push(value) },
+    {
+      browserEnabled: false,
+      browserModule: {
+        setupBrowserRuntime: async () => { disabledLoads++; throw new Error('must not load'); },
+        closeBrowserRuntime: async () => {},
+      },
+    },
+  );
+  const disabledDoc = cuaDisabled.rewriteDocumentation();
+  assert.doesNotMatch(disabledDoc, /getBrowser|getTab|createBrowserTab/);
+  assert.match(disabledDoc, /## Desktop\n/);
+  await assert.rejects(cuaDisabled.getBrowser(), /QWEN_CUA_DISABLE_BROWSER/);
+  await assert.rejects(cuaDisabled.getTab('tab-1'), /QWEN_CUA_DISABLE_BROWSER/);
+  await assert.rejects(cuaDisabled.createBrowserTab(), /QWEN_CUA_DISABLE_BROWSER/);
+  assert.equal(disabledLoads, 0);
+});
+
 test('disposing during a lazy browser import prevents a late browser connection', async () => {
   let resolveModule; let connected = 0;
   const pending = new Promise((resolve) => { resolveModule = resolve; });

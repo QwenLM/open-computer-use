@@ -39,6 +39,13 @@ vi.mock('./bridge/discovery.js', async (importOriginal) => ({
   discoverChromeProfiles: discovery.discover,
 }));
 
+vi.mock('./bridge/socket-path.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./bridge/socket-path.js')>()),
+  verifySocketPeerPath: vi.fn(async () => {
+    throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+  }),
+}));
+
 import { createBrowserBackend } from './runtime.js';
 
 beforeEach(() => {
@@ -186,8 +193,25 @@ describe('createBrowserBackend', () => {
     },
   );
 
-  it('lists no browsers at once where no Native Host can be registered', async () => {
+  it('registers the Native Host on Windows when no managed override is set', async () => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
+    vi.stubEnv('QWEN_BROWSER_USE_SOCKET_PATH', '');
+    vi.stubEnv('QWEN_BROWSER_USE_DISCOVERY_DIR', '');
+
+    const backend = await createBrowserBackend();
+    expect(installer.ensure).toHaveBeenCalledOnce();
+
+    let settled = false;
+    void backend
+      .dispatch('browsers.list', {})
+      .then(() => (settled = true))
+      .catch(() => (settled = true));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(settled).toBe(false);
+  });
+
+  it('lists no browsers at once where no Native Host can be registered', async () => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('freebsd');
     vi.stubEnv('QWEN_BROWSER_USE_SOCKET_PATH', '');
     vi.stubEnv('QWEN_BROWSER_USE_DISCOVERY_DIR', '');
 
@@ -215,7 +239,7 @@ describe('createBrowserBackend', () => {
   });
 
   it('rejects a start at once where no Native Host can be registered', async () => {
-    vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('freebsd');
     vi.stubEnv('QWEN_BROWSER_USE_SOCKET_PATH', '');
     vi.stubEnv('QWEN_BROWSER_USE_DISCOVERY_DIR', '');
 
@@ -245,7 +269,7 @@ describe('createBrowserBackend', () => {
   ])(
     'still waits out the connect budget for a managed %s on such a platform',
     async (name, value) => {
-      vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
+      vi.spyOn(process, 'platform', 'get').mockReturnValue('freebsd');
       vi.stubEnv('QWEN_BROWSER_USE_SOCKET_PATH', '');
       vi.stubEnv(name, value);
 
