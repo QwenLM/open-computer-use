@@ -197,7 +197,7 @@ launched it). Automation may also be requested for document/Finder actions.
 These SDK grants follow the host's OS responsibility chain; the standalone
 `QwenCuaDriver.app` grant does not replace them. On Linux, pass the desktop
 environment as described below. Browser automation uses Chrome 125 or later on
-macOS/Linux and requires the
+macOS, Linux and Windows and requires the
 [Qwen Code browser extension](https://chromewebstore.google.com/detail/qwen-code/hdhmmjclhibojdddmancfgbkleahfaph)
 installed in the Chrome profile you want to control.
 
@@ -225,6 +225,7 @@ Environment:
 - `QWEN_NODE_REPL_ROOTS` — extra readable roots (path-list, OS delimiter).
 - `QWEN_NODE_REPL_MODULE_DIRS` — host-configured `node_modules` directories (path-list, OS delimiter); retained across reset.
 - `QWEN_NODE_REPL_DEBUG` — set truthy for stderr debug logging.
+- `QWEN_CUA_DISABLE_BROWSER` — set `1`/`true`/`yes` to omit Browser Use APIs from `cua` runtime documentation and reject `cua.getBrowser`/`getTab`/`createBrowserTab` without loading `@qwen-code/browser-use`.
 
 ### Linux desktop sessions
 

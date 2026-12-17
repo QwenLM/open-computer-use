@@ -79,7 +79,7 @@ npm run check:native
 ## 平台与发布状态
 
 桌面自动化支持 macOS、Windows 和 Linux X11/XWayland，不支持原生 Wayland。
-Browser Use 的 Native Host 注册目前支持 macOS/Linux，尚未实现 Windows 注册。
+Browser Use 的 Native Host 注册支持 macOS、Linux 和 Windows（Chrome、Chromium/Chrome for Testing 与 Edge）。
 
 0.28 开发快照中的 macOS 原生崩溃问题仍在调查，迁移验证不代表该问题已修复。
 使用发布安装命令前，需先配置新仓库的签名与 npm trusted publisher，并实际发布

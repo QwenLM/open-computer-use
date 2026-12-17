@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { ComputerUse, ComputerUseError } from './index.js';
-import { documentation } from './documentation.js';
+import { documentation, isBrowserDisabled } from './documentation.js';
 import { createBrowserFacade } from './browser.js';
 
 const CELL = Symbol.for('qwen.nodeRepl.cell');
@@ -28,8 +28,15 @@ function fingerprint(bytes) {
   return `${bytes.length}:${hash >>> 0}`;
 }
 
-export function createCua(runtime, { computer, browserModule } = {}) {
+export function createCua(
+  runtime,
+  { computer, browserModule, browserEnabled = !isBrowserDisabled() } = {},
+) {
   const browser = createBrowserFacade(runtime, browserModule && (() => Promise.resolve(browserModule)));
+  const disabledBrowserError = () =>
+    new Error(
+      'Browser Use is disabled by QWEN_CUA_DISABLE_BROWSER. Use desktop automation (cua.getApp) instead.',
+    );
   let closed = false;
   let connection = computer ? Promise.resolve(computer) : undefined;
   const handles = new WeakMap();
@@ -321,9 +328,24 @@ export function createCua(runtime, { computer, browserModule } = {}) {
   });
   return Object.freeze({
     desktop,
-    getBrowser: (...args) => guarded(() => browser.getBrowser(...args), undefined, false),
-    getTab: (...args) => guarded(() => browser.getTab(...args), undefined, false),
-    createBrowserTab: (...args) => guarded(() => browser.createBrowserTab(...args), undefined, false),
+    getBrowser: (...args) =>
+      guarded(
+        () => (browserEnabled ? browser.getBrowser(...args) : Promise.reject(disabledBrowserError())),
+        undefined,
+        false,
+      ),
+    getTab: (...args) =>
+      guarded(
+        () => (browserEnabled ? browser.getTab(...args) : Promise.reject(disabledBrowserError())),
+        undefined,
+        false,
+      ),
+    createBrowserTab: (...args) =>
+      guarded(
+        () => (browserEnabled ? browser.createBrowserTab(...args) : Promise.reject(disabledBrowserError())),
+        undefined,
+        false,
+      ),
     async [Symbol.asyncDispose]() {
       if (closed) return;
       closed = true;
@@ -337,7 +359,7 @@ export function createCua(runtime, { computer, browserModule } = {}) {
     },
     rewriteDocumentation() {
       beginCell();
-      const text = documentation();
+      const text = documentation(process.platform, { browserEnabled });
       runtime.write(text);
       return text;
     },
