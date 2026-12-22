@@ -142,6 +142,7 @@ function processIsAlive(pid: number): boolean {
 
 async function removeDeadHost(record: string, socketPath: string) {
   await unlink(record).catch(() => undefined);
+  if (process.platform === 'win32') return;
   const info = await lstat(socketPath).catch(() => undefined);
   if (info?.isSocket() && info.uid === process.getuid!())
     await unlink(socketPath).catch(() => undefined);

@@ -8,6 +8,11 @@ import { statSync } from 'node:fs';
 import { posix } from 'node:path';
 
 export const CHROME_BRIDGE_PROTOCOL_VERSION = 3;
+export const NATIVE_HOST_SUPPORTED_PLATFORMS: readonly NodeJS.Platform[] = [
+  'darwin',
+  'linux',
+  'win32',
+];
 // Protocol 3 registers under its own host name and launcher. Qwen Code
 // releases speaking protocol 2 re-register `com.qwen.browser` (and its
 // `native-host.sh` launcher) on every first use, so sharing that name would

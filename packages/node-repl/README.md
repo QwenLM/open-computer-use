@@ -72,11 +72,11 @@ Call `cua.rewriteDocumentation()` after context compaction. `cua.desktop` provid
 
 Install Node.js **22 or later**, including npm, and the MCP client you want to
 use. Run the server on the computer whose desktop you want to control.
-The commands below target **0.33.0** and require that version's npm packages
-and native GitHub Release (`cua-driver-rs-v0.33.0`) to be published.
+The commands below target **0.33.1** and require that version's npm packages
+and native GitHub Release (`cua-driver-rs-v0.33.1`) to be published.
 
 `npx` downloads the server on first launch. It automatically installs
-`@qwen-code/cua-sdk@0.33.0` and `@qwen-code/browser-use@0.33.0`; the SDK's
+`@qwen-code/cua-sdk@0.33.1` and `@qwen-code/browser-use@0.33.1`; the SDK's
 installation downloads the matching native payload and verifies its SHA-256
 checksum. Allow npm installation scripts and network access to npm and GitHub
 Releases. No separate SDK install, manual SDK import, skill installation,
@@ -92,7 +92,7 @@ the same version. For direct native MCP tools instead of JavaScript, see the
 On macOS/Linux:
 
 ```bash
-qwen mcp add --scope user node-repl npx -y @qwen-code/node-repl-mcp@0.33.0
+qwen mcp add --scope user node-repl npx -y @qwen-code/node-repl-mcp@0.33.1
 ```
 
 This writes the server entry to `~/.qwen/settings.json`. Use `--scope project`
@@ -104,7 +104,7 @@ settings entry is:
   "mcpServers": {
     "node-repl": {
       "command": "npx",
-      "args": ["-y", "@qwen-code/node-repl-mcp@0.33.0"],
+      "args": ["-y", "@qwen-code/node-repl-mcp@0.33.1"],
     },
   },
 }
@@ -115,7 +115,7 @@ settings entry is:
 On macOS/Linux:
 
 ```bash
-claude mcp add --scope user --transport stdio node-repl -- npx -y @qwen-code/node-repl-mcp@0.33.0
+claude mcp add --scope user --transport stdio node-repl -- npx -y @qwen-code/node-repl-mcp@0.33.1
 ```
 
 User scope is stored in `~/.claude.json`. Use `--scope project` to write the
@@ -128,7 +128,7 @@ JSON shape as above. See the
 On macOS/Linux:
 
 ```bash
-codex mcp add node-repl -- npx -y @qwen-code/node-repl-mcp@0.33.0
+codex mcp add node-repl -- npx -y @qwen-code/node-repl-mcp@0.33.1
 ```
 
 Alternatively, add the following to `~/.codex/config.toml`. The longer startup
@@ -138,7 +138,7 @@ existing table if you registered the server with the CLI.
 ```toml
 [mcp_servers.node-repl]
 command = "npx"
-args = ["-y", "@qwen-code/node-repl-mcp@0.33.0"]
+args = ["-y", "@qwen-code/node-repl-mcp@0.33.1"]
 startup_timeout_sec = 120
 ```
 
@@ -153,17 +153,17 @@ your chosen client:
 
 ```powershell
 # Qwen Code
-qwen mcp add --scope user node-repl cmd.exe /d /c npx -y @qwen-code/node-repl-mcp@0.33.0
+qwen mcp add --scope user node-repl cmd.exe /d /c npx -y @qwen-code/node-repl-mcp@0.33.1
 
 # Claude Code
-claude mcp add --scope user --transport stdio node-repl -- cmd.exe /d /c npx -y @qwen-code/node-repl-mcp@0.33.0
+claude mcp add --scope user --transport stdio node-repl -- cmd.exe /d /c npx -y @qwen-code/node-repl-mcp@0.33.1
 
 # Codex
-codex mcp add node-repl -- cmd.exe /d /c npx -y @qwen-code/node-repl-mcp@0.33.0
+codex mcp add node-repl -- cmd.exe /d /c npx -y @qwen-code/node-repl-mcp@0.33.1
 ```
 
 For manual JSON/TOML configuration on Windows, set `command` to `"cmd.exe"`
-and `args` to `["/d", "/c", "npx", "-y", "@qwen-code/node-repl-mcp@0.33.0"]`.
+and `args` to `["/d", "/c", "npx", "-y", "@qwen-code/node-repl-mcp@0.33.1"]`.
 
 ### Permissions and connection check
 
@@ -197,7 +197,7 @@ launched it). Automation may also be requested for document/Finder actions.
 These SDK grants follow the host's OS responsibility chain; the standalone
 `QwenCuaDriver.app` grant does not replace them. On Linux, pass the desktop
 environment as described below. Browser automation uses Chrome 125 or later on
-macOS/Linux and requires the
+macOS, Linux and Windows and requires the
 [Qwen Code browser extension](https://chromewebstore.google.com/detail/qwen-code/hdhmmjclhibojdddmancfgbkleahfaph)
 installed in the Chrome profile you want to control.
 
@@ -225,6 +225,7 @@ Environment:
 - `QWEN_NODE_REPL_ROOTS` — extra readable roots (path-list, OS delimiter).
 - `QWEN_NODE_REPL_MODULE_DIRS` — host-configured `node_modules` directories (path-list, OS delimiter); retained across reset.
 - `QWEN_NODE_REPL_DEBUG` — set truthy for stderr debug logging.
+- `QWEN_CUA_DISABLE_BROWSER` — set `1`/`true`/`yes` to omit Browser Use APIs from `cua` runtime documentation and reject `cua.getBrowser`/`getTab`/`createBrowserTab` without loading `@qwen-code/browser-use`.
 
 ### Linux desktop sessions
 
@@ -236,7 +237,7 @@ add the following allowlist to the existing server entry in `config.toml`:
 ```toml
 [mcp_servers.node-repl]
 command = "npx"
-args = ["-y", "@qwen-code/node-repl-mcp@0.33.0"]
+args = ["-y", "@qwen-code/node-repl-mcp@0.33.1"]
 startup_timeout_sec = 120
 env_vars = ["DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS", "XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "GTK_MODULES", "QT_ACCESSIBILITY", "QT_LINUX_ACCESSIBILITY_ALWAYS_ON"]
 ```
@@ -261,7 +262,7 @@ somewhere else, typically a headless dev box, so the Computer Use runtime can
 drive the desktop you are sitting at. On macOS:
 
 ```bash
-npx -y @qwen-code/node-repl-mcp@0.33.0 desktop-relay install
+npx -y @qwen-code/node-repl-mcp@0.33.1 desktop-relay install
 ```
 
 This installs the server and `@qwen-code/cua-sdk` under `~/.qwen/desktop-relay`

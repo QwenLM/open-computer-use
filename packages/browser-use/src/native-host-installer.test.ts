@@ -16,8 +16,10 @@ import {
   installChromeNativeHost,
   NativeHostNewerError,
   nativeHostInstallHome,
+  parseWindowsRegDefaultOutput,
   statusChromeNativeHost,
   uninstallChromeNativeHost,
+  type WindowsRegistry,
 } from './native-host-installer.js';
 import {
   CHROME_BRIDGE_PROTOCOL_VERSION,
@@ -519,9 +521,9 @@ describe('Chrome Native Host installer', () => {
   it('refuses unsupported platforms without writing anything', async () => {
     const fixture = createFixture();
     await expect(
-      installChromeNativeHost({ ...fixture, platform: 'win32' }),
+      installChromeNativeHost({ ...fixture, platform: 'freebsd' }),
     ).rejects.toThrow(
-      'Automatic Native Messaging installation supports macOS and Linux',
+      'Automatic Native Messaging installation supports macOS, Linux and Windows',
     );
     expect(fs.existsSync(fixture.homeDir)).toBe(false);
   });
@@ -802,6 +804,315 @@ describe('first-use Native Host setup', () => {
       action: 'reused',
     });
     expect(fs.readFileSync(legacyLauncher, 'utf8')).toContain('checkout-b');
+  });
+});
+
+describe('Windows Chrome Native Host installer', () => {
+  function memoryRegistry(initial: Record<string, string> = {}) {
+    const store = new Map<string, string>(
+      Object.entries(initial).map(([k, v]) => [k.toLowerCase(), v]),
+    );
+    const registry: WindowsRegistry = {
+      async getDefaultValue(keyPath: string) {
+        return store.get(keyPath.toLowerCase()) ?? null;
+      },
+      async setDefaultValue(keyPath: string, value: string) {
+        store.set(keyPath.toLowerCase(), value);
+      },
+      async deleteKey(keyPath: string) {
+        store.delete(keyPath.toLowerCase());
+      },
+    };
+    return { store, registry };
+  }
+
+  const chromeKey = `HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\${CHROME_NATIVE_HOST_NAME}`;
+  const chromiumKey = `HKCU\\Software\\Chromium\\NativeMessagingHosts\\${CHROME_NATIVE_HOST_NAME}`;
+  const edgeKey = `HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\${CHROME_NATIVE_HOST_NAME}`;
+
+  it('installs host.cmd, manifest JSON and HKCU registry keys for Chrome, Chromium and Edge', async () => {
+    const fixture = createFixture();
+    const { store, registry } = memoryRegistry();
+    const nodeWithPercent = path.join(
+      path.dirname(fixture.nodePath),
+      'node%22',
+    );
+    fs.writeFileSync(nodeWithPercent, 'node');
+    const options = {
+      ...fixture,
+      nodePath: nodeWithPercent,
+      platform: 'win32' as const,
+      registry,
+    };
+
+    const result = await installChromeNativeHost(options);
+    expect(result.ready).toBe(true);
+    expect(result.skippedForeignPaths).toEqual([]);
+    expect(result.launcherPath).toBe(
+      path.join(fixture.homeDir, '.qwen', 'browser-use', 'host.cmd'),
+    );
+    expect(result.manifestPaths).toEqual([chromeKey, chromiumKey, edgeKey]);
+    expect(result.installedPaths).toEqual([
+      chromeKey,
+      chromiumKey,
+      edgeKey,
+      result.launcherPath,
+    ]);
+    expect(result.protocolVersion).toBe(CHROME_BRIDGE_PROTOCOL_VERSION);
+    expect(result.hostRevision).toBe(CHROME_NATIVE_HOST_REVISION);
+
+    const manifestPath = path.join(
+      fixture.homeDir,
+      '.qwen',
+      'browser-use',
+      `${CHROME_NATIVE_HOST_NAME}.json`,
+    );
+    expect(store.get(chromeKey.toLowerCase())).toBe(manifestPath);
+    expect(store.get(chromiumKey.toLowerCase())).toBe(manifestPath);
+    expect(store.get(edgeKey.toLowerCase())).toBe(manifestPath);
+
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    expect(manifest).toEqual({
+      name: CHROME_NATIVE_HOST_NAME,
+      description: 'Qwen Browser Use',
+      path: result.launcherPath,
+      type: 'stdio',
+      allowed_origins: CHROME_EXTENSION_IDS.map(
+        (id) => 'chrome-extension://' + id + '/',
+      ),
+    });
+
+    const launcher = fs.readFileSync(result.launcherPath, 'utf8');
+    expect(
+      launcher.startsWith('@echo off\r\nREM qwen-browser-use native host\r\n'),
+    ).toBe(true);
+    expect(launcher).toContain(`"${nodeWithPercent.replaceAll('%', '%%')}"`);
+    expect(launcher).toContain(
+      `"${result.nativeHostPath!.replaceAll('%', '%%')}" %*`,
+    );
+
+    const reused = await ensureChromeNativeHost(options);
+    expect(reused.action).toBe('reused');
+    expect(reused.ready).toBe(true);
+  });
+
+  it('preserves foreign registry entries, manifests and launchers on Windows', async () => {
+    const fixture = createFixture();
+    const foreignManifest = 'C:\\OtherTool\\native-host.json';
+    const { store, registry } = memoryRegistry({
+      [chromeKey]: foreignManifest,
+    });
+    const options = { ...fixture, platform: 'win32' as const, registry };
+
+    const installed = await installChromeNativeHost(options);
+    expect(installed.ready).toBe(true);
+    expect(installed.skippedForeignPaths).toEqual([chromeKey]);
+    expect(installed.installedPaths).toEqual([
+      chromiumKey,
+      edgeKey,
+      installed.launcherPath,
+    ]);
+    expect(store.get(chromeKey.toLowerCase())).toBe(foreignManifest);
+
+    // Uninstall deletes only owned registry keys and files, never the foreign one.
+    const uninstalled = await uninstallChromeNativeHost(options);
+    expect(uninstalled.skippedForeignPaths).toEqual([chromeKey]);
+    expect(store.get(chromeKey.toLowerCase())).toBe(foreignManifest);
+    expect(store.has(chromiumKey.toLowerCase())).toBe(false);
+    expect(store.has(edgeKey.toLowerCase())).toBe(false);
+    expect(fs.existsSync(installed.launcherPath)).toBe(false);
+  });
+
+  it('reports not ready when all Windows registry keys are owned by foreign programs', async () => {
+    const fixture = createFixture();
+    const { registry } = memoryRegistry({
+      [chromeKey]: 'C:\\Other\\a.json',
+      [chromiumKey]: 'C:\\Other\\b.json',
+      [edgeKey]: 'C:\\Other\\c.json',
+    });
+    const status = await installChromeNativeHost({
+      ...fixture,
+      platform: 'win32',
+      registry,
+    });
+    expect(status.ready).toBe(false);
+    expect(status.skippedForeignPaths).toEqual([
+      chromeKey,
+      chromiumKey,
+      edgeKey,
+    ]);
+  });
+
+  it('refuses to overwrite a foreign manifest file or foreign host.cmd on Windows', async () => {
+    const fixture = createFixture();
+    const { store, registry } = memoryRegistry();
+    const baseDir = path.join(fixture.homeDir, '.qwen', 'browser-use');
+    fs.mkdirSync(baseDir, { recursive: true });
+    const manifestPath = path.join(baseDir, `${CHROME_NATIVE_HOST_NAME}.json`);
+    const foreignJson = JSON.stringify({
+      name: CHROME_NATIVE_HOST_NAME,
+      type: 'stdio',
+      path: 'C:\\Other\\host.exe',
+      allowed_origins: ['chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/'],
+    });
+    fs.writeFileSync(manifestPath, foreignJson);
+    const status = await installChromeNativeHost({
+      ...fixture,
+      platform: 'win32',
+      registry,
+    });
+    expect(status.ready).toBe(false);
+    expect(status.skippedForeignPaths).toContain(manifestPath);
+    expect(fs.readFileSync(manifestPath, 'utf8')).toBe(foreignJson);
+    expect(store.size).toBe(0);
+
+    fs.writeFileSync(
+      path.join(baseDir, 'host.cmd'),
+      '@echo off\r\necho foreign\r\n',
+    );
+    await expect(
+      installChromeNativeHost({ ...fixture, platform: 'win32', registry }),
+    ).rejects.toThrow('Refusing to replace a foreign Native Host launcher');
+  });
+
+  it('refuses to downgrade a newer protocol on Windows', async () => {
+    const fixture = createFixture();
+    const { registry } = memoryRegistry();
+    const options = { ...fixture, platform: 'win32' as const, registry };
+    const installed = await installChromeNativeHost(options);
+    const launcher = fs.readFileSync(installed.launcherPath, 'utf8');
+    fs.writeFileSync(
+      installed.launcherPath,
+      launcher.replace(
+        `"protocolVersion":${CHROME_BRIDGE_PROTOCOL_VERSION}`,
+        `"protocolVersion":${CHROME_BRIDGE_PROTOCOL_VERSION + 1}`,
+      ),
+    );
+    await expect(ensureChromeNativeHost(options)).rejects.toThrow(
+      NativeHostNewerError,
+    );
+  });
+
+  it.each(['bad"node.exe', 'bad\nnode.exe'])(
+    'rejects quotes or newlines in Windows launcher paths (%j)',
+    async (badLeaf) => {
+      const fixture = createFixture();
+      const { registry } = memoryRegistry();
+      const badNode = path.join(path.dirname(fixture.nodePath), badLeaf);
+      await expect(
+        installChromeNativeHost({
+          ...fixture,
+          nodePath: badNode,
+          platform: 'win32',
+          registry,
+        }),
+      ).rejects.toThrow('Unsupported character in Windows launcher path');
+    },
+  );
+
+  it('parses reg.exe /ve output across English, Chinese, French and tab-delimited formats', () => {
+    expect(
+      parseWindowsRegDefaultOutput(
+        `\r\n${chromeKey}\r\n    (Default)    REG_SZ    C:\\Users\\Alice Smith\\.qwen\\browser-use\\com.qwen.browser_use.json\r\n`,
+      ),
+    ).toBe(
+      'C:\\Users\\Alice Smith\\.qwen\\browser-use\\com.qwen.browser_use.json',
+    );
+    expect(
+      parseWindowsRegDefaultOutput(
+        `\r\n${chromeKey}\r\n    (默认)    REG_SZ    C:\\Users\\alice\\com.qwen.browser_use.json\r\n`,
+      ),
+    ).toBe('C:\\Users\\alice\\com.qwen.browser_use.json');
+    expect(
+      parseWindowsRegDefaultOutput(
+        `\r\n${chromeKey}\r\n    (par défaut)\tREG_EXPAND_SZ\tC:\\Users\\alice\\host.json\r\n`,
+      ),
+    ).toBe('C:\\Users\\alice\\host.json');
+    expect(
+      parseWindowsRegDefaultOutput(
+        `\r\n${chromeKey}\r\n    (Default)    REG_SZ    (value not set)\r\n`,
+      ),
+    ).toBeNull();
+    expect(
+      parseWindowsRegDefaultOutput(
+        `\r\n${chromeKey}\r\n    (默认)    REG_SZ    (数值未设置)\r\n`,
+      ),
+    ).toBeNull();
+  });
+
+  it('describes Windows Chrome, Chrome for Testing, Chromium and Edge profiles', async () => {
+    const fixture = createFixture();
+    const localAppData = path.join(fixture.homeDir, 'AppData', 'Local');
+    const seedWin = (
+      relDir: string,
+      profileDir: string,
+      profileName: string,
+      extInstanceId: string,
+      lastUsed: string,
+    ) => {
+      const root = path.join(localAppData, relDir);
+      fs.mkdirSync(root, { recursive: true });
+      fs.writeFileSync(
+        path.join(root, 'Local State'),
+        JSON.stringify({
+          profile: {
+            last_used: lastUsed,
+            info_cache: { [profileDir]: { name: profileName } },
+          },
+        }),
+      );
+      const storage = path.join(
+        root,
+        profileDir,
+        'Local Extension Settings',
+        CHROME_EXTENSION_ID,
+      );
+      fs.mkdirSync(storage, { recursive: true });
+      fs.writeFileSync(
+        path.join(storage, '000003.log'),
+        Buffer.from('browserUseInstanceId"' + extInstanceId + '"'),
+      );
+    };
+
+    seedWin(
+      'Google/Chrome/User Data',
+      'Default',
+      'Work',
+      'win-chrome',
+      'Default',
+    );
+    seedWin(
+      'Google/Chrome for Testing/User Data',
+      'Default',
+      'Lab',
+      'win-cft',
+      'Profile 1',
+    );
+    seedWin(
+      'Chromium/User Data',
+      'Profile 1',
+      'Dev',
+      'win-chromium',
+      'Profile 1',
+    );
+    seedWin(
+      'Microsoft/Edge/User Data',
+      'Default',
+      'Personal',
+      'win-edge',
+      'Default',
+    );
+
+    const described = await describeChromeProfiles(
+      { homeDir: fixture.homeDir, localAppData, platform: 'win32' },
+      ['win-chrome', 'win-cft', 'win-chromium', 'win-edge'],
+    );
+    expect(Object.fromEntries(described)).toEqual({
+      'win-chrome': { name: 'Chrome · Work', lastUsed: true },
+      'win-cft': { name: 'Chrome for Testing · Lab', lastUsed: false },
+      'win-chromium': { name: 'Chromium · Dev', lastUsed: true },
+      'win-edge': { name: 'Edge · Personal', lastUsed: true },
+    });
   });
 });
 

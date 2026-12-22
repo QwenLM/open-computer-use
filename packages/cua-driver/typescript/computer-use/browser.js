@@ -13,6 +13,14 @@ export function createBrowserFacade(runtime, load = () => import('@qwen-code/bro
   async function getBrowser(selector) {
     const current = await connected();
     const inventory = await current.browsers.list();
+    if (inventory.length === 0) {
+      throw new Error(
+        'No Chrome browser with the Qwen Browser Use extension is connected (Available browsers: []). ' +
+          'Browser Use connects through the Qwen Chrome extension and Native Messaging host (not CDP / remote-debugging ports), ' +
+          'and createBrowserTab() cannot launch a browser process. ' +
+          'Open a browser with the Qwen extension enabled, or use desktop automation (cua.getApp) instead.',
+      );
+    }
     const id = typeof selector === 'string' ? selector : selector?.id;
     const matches = inventory.filter((browser) => id === undefined || browser.id === id || browser.name === id);
     if (matches.length !== 1) {

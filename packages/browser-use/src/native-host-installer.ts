@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import {
@@ -18,42 +19,49 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve, win32 } from 'node:path';
+import { promisify } from 'node:util';
 
 import {
   CHROME_BRIDGE_PROTOCOL_VERSION,
   CHROME_EXTENSION_IDS,
   CHROME_NATIVE_HOST_NAME,
   CHROME_NATIVE_HOST_REVISION,
+  NATIVE_HOST_SUPPORTED_PLATFORMS,
 } from './bridge/protocol.js';
 import type { ChromeProfileDescriber } from './bridge/discovery.js';
 
+export { NATIVE_HOST_SUPPORTED_PLATFORMS };
+
+const execFileAsync = promisify(execFile);
+
 const LAUNCHER_MARKER = '# qwen-browser-use native host';
 const INSTALLATION_MARKER = '# installation ';
+const WIN_LAUNCHER_MARKER = 'REM qwen-browser-use native host';
+const WIN_INSTALLATION_MARKER = 'REM installation ';
 const MANIFEST_FILE = CHROME_NATIVE_HOST_NAME + '.json';
 const ALLOWED_ORIGINS = CHROME_EXTENSION_IDS.map(
   (id) => 'chrome-extension://' + id + '/',
 );
-
-/**
- * Native Host registration is implemented for these platforms only. The
- * reason is implementation-shaped, not a Chrome limitation: `resolveOptions`
- * has Chrome profile roots for darwin and linux and writes a POSIX `#!/bin/sh`
- * launcher. Windows does have a profile root and a Native Messaging registry
- * key, so adding `win32` here is only correct together with teaching the
- * installer to register there. The runtime's fast-fail for unregisterable
- * platforms reads this same list, so the two cannot drift apart.
- */
-export const NATIVE_HOST_SUPPORTED_PLATFORMS: readonly NodeJS.Platform[] = [
-  'darwin',
-  'linux',
+const WINDOWS_REGISTRY_KEYS: readonly string[] = [
+  `HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\${CHROME_NATIVE_HOST_NAME}`,
+  `HKCU\\Software\\Chromium\\NativeMessagingHosts\\${CHROME_NATIVE_HOST_NAME}`,
+  `HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\${CHROME_NATIVE_HOST_NAME}`,
 ];
+
+export interface WindowsRegistry {
+  getDefaultValue(keyPath: string): Promise<string | null>;
+  setDefaultValue(keyPath: string, value: string): Promise<void>;
+  deleteKey(keyPath: string): Promise<void>;
+}
 
 export interface NativeHostInstallOptions {
   nativeHostPath: string;
   homeDir?: string;
+  localAppData?: string;
   nodePath?: string;
   platform?: NodeJS.Platform;
+  registry?: WindowsRegistry;
 }
 
 export interface NativeHostInstallResult {
@@ -81,10 +89,22 @@ export async function installChromeNativeHost(
   options: NativeHostInstallOptions,
 ): Promise<NativeHostStatus> {
   const resolved = resolveOptions(options);
+  if (resolved.platform === 'win32') {
+    // Reject characters that cmd.exe cannot safely quote before touching disk
+    // (and before access(), since Windows filesystems forbid quotes/newlines).
+    cmdQuote(resolved.nodePath);
+    cmdQuote(resolved.launcherPath);
+  }
   const hostContents = await readFile(resolved.nativeHostPath, 'utf8');
-  await access(resolved.nodePath, constants.X_OK);
+  await access(
+    resolved.nodePath,
+    resolved.platform === 'win32' ? constants.R_OK : constants.X_OK,
+  );
   const existingLauncher = await readExistingFile(resolved.launcherPath);
-  if (existingLauncher !== null && !isOwnedLauncher(existingLauncher)) {
+  if (
+    existingLauncher !== null &&
+    !isOwnedLauncher(existingLauncher, resolved.platform)
+  ) {
     throw new Error(
       'Refusing to replace a foreign Native Host launcher: ' +
         resolved.launcherPath,
@@ -116,17 +136,12 @@ export async function installChromeNativeHost(
   };
   await atomicWrite(
     resolved.launcherPath,
-    [
-      '#!/bin/sh',
-      LAUNCHER_MARKER,
-      INSTALLATION_MARKER + JSON.stringify(installation),
-      'exec ' +
-        shellQuote(resolved.nodePath) +
-        ' ' +
-        shellQuote(installedHostPath) +
-        ' "$@"',
-      '',
-    ].join('\n'),
+    buildLauncherContents(
+      resolved.platform,
+      resolved.nodePath,
+      installedHostPath,
+      installation,
+    ),
     0o700,
     existingLauncher,
   );
@@ -178,19 +193,41 @@ export async function uninstallChromeNativeHost(
 ): Promise<NativeHostInstallResult> {
   const resolved = resolveOptions(options);
   const skippedForeignPaths: string[] = [];
-  for (const manifestPath of resolved.manifestPaths) {
-    const contents = await readExistingFile(manifestPath);
-    if (contents === null) continue;
-    if (isOwnedManifest(contents, resolved.launcherPath)) {
-      await rm(manifestPath, { force: true });
-    } else {
-      skippedForeignPaths.push(manifestPath);
+  if (resolved.platform === 'win32') {
+    const manifestFile = resolved.manifestFilePath!;
+    const registry = resolved.registry!;
+    for (const keyPath of resolved.manifestPaths) {
+      const target = await registry.getDefaultValue(keyPath);
+      if (target === null) continue;
+      if (samePlatformPath(target, manifestFile, 'win32')) {
+        await registry.deleteKey(keyPath);
+      } else {
+        skippedForeignPaths.push(keyPath);
+      }
+    }
+    const manifestContents = await readExistingFile(manifestFile);
+    if (manifestContents !== null) {
+      if (isOwnedManifest(manifestContents, resolved.launcherPath, 'win32')) {
+        await rm(manifestFile, { force: true });
+      } else {
+        skippedForeignPaths.push(manifestFile);
+      }
+    }
+  } else {
+    for (const manifestPath of resolved.manifestPaths) {
+      const contents = await readExistingFile(manifestPath);
+      if (contents === null) continue;
+      if (isOwnedManifest(contents, resolved.launcherPath, resolved.platform)) {
+        await rm(manifestPath, { force: true });
+      } else {
+        skippedForeignPaths.push(manifestPath);
+      }
     }
   }
 
   const launcher = await readExistingFile(resolved.launcherPath);
   if (launcher !== null) {
-    if (isOwnedLauncher(launcher)) {
+    if (isOwnedLauncher(launcher, resolved.platform)) {
       await rm(resolved.launcherPath, { force: true });
       // The launcher is the only reference to the installed Host copies, so
       // they are unreachable once it is gone. A running Host keeps working:
@@ -216,22 +253,48 @@ export async function statusChromeNativeHost(
   const resolved = resolveOptions(options);
   const installedPaths: string[] = [];
   const skippedForeignPaths: string[] = [];
-  for (const manifestPath of resolved.manifestPaths) {
-    const contents = await readExistingFile(manifestPath);
-    if (contents === null) continue;
-    if (isOwnedManifest(contents, resolved.launcherPath)) {
-      installedPaths.push(manifestPath);
-    } else {
-      skippedForeignPaths.push(manifestPath);
+  let manifestReady = true;
+  if (resolved.platform === 'win32') {
+    const manifestFile = resolved.manifestFilePath!;
+    const manifestContents = await readExistingFile(manifestFile);
+    manifestReady =
+      manifestContents !== null &&
+      isOwnedManifest(manifestContents, resolved.launcherPath, 'win32');
+    if (manifestContents !== null && !manifestReady) {
+      skippedForeignPaths.push(manifestFile);
+    }
+    const registry = resolved.registry!;
+    for (const keyPath of resolved.manifestPaths) {
+      const target = await registry.getDefaultValue(keyPath);
+      if (target === null) continue;
+      if (samePlatformPath(target, manifestFile, 'win32')) {
+        if (manifestReady) installedPaths.push(keyPath);
+      } else {
+        skippedForeignPaths.push(keyPath);
+      }
+    }
+  } else {
+    for (const manifestPath of resolved.manifestPaths) {
+      const contents = await readExistingFile(manifestPath);
+      if (contents === null) continue;
+      if (isOwnedManifest(contents, resolved.launcherPath, resolved.platform)) {
+        installedPaths.push(manifestPath);
+      } else {
+        skippedForeignPaths.push(manifestPath);
+      }
     }
   }
   const launcher = await readExistingFile(resolved.launcherPath);
-  if (launcher !== null && isOwnedLauncher(launcher)) {
+  const launcherOwned =
+    launcher !== null && isOwnedLauncher(launcher, resolved.platform);
+  if (launcherOwned) {
     installedPaths.push(resolved.launcherPath);
   } else if (launcher !== null) {
     skippedForeignPaths.push(resolved.launcherPath);
   }
-  const installation = readInstallation(launcher);
+  const installation = readInstallation(launcher, resolved.platform);
+  const execCheckMode =
+    resolved.platform === 'win32' ? constants.R_OK : constants.X_OK;
   return {
     launcherPath: resolved.launcherPath,
     manifestPaths: resolved.manifestPaths,
@@ -242,28 +305,35 @@ export async function statusChromeNativeHost(
     nativeHostPath: installation?.nativeHostPath ?? null,
     ready:
       installation !== null &&
+      manifestReady &&
+      launcherOwned &&
       installedPaths.length > 1 &&
       (await pathExists(installation.nativeHostPath, constants.R_OK)) &&
-      (await pathExists(resolved.launcherPath, constants.X_OK)) &&
-      (await pathExists(installation.nodePath, constants.X_OK)),
+      (await pathExists(resolved.launcherPath, execCheckMode)) &&
+      (await pathExists(installation.nodePath, execCheckMode)),
   };
 }
 
-function readInstallation(launcher: string | null): InstalledHost | null {
-  if (launcher === null || !isOwnedLauncher(launcher)) return null;
-  const line = launcher.split('\n')[2];
-  if (!line?.startsWith(INSTALLATION_MARKER)) return null;
+function readInstallation(
+  launcher: string | null,
+  platform: NodeJS.Platform,
+): InstalledHost | null {
+  if (launcher === null || !isOwnedLauncher(launcher, platform)) return null;
+  const line = launcher.split(/\r?\n/)[2];
+  const marker =
+    platform === 'win32' ? WIN_INSTALLATION_MARKER : INSTALLATION_MARKER;
+  if (!line?.startsWith(marker)) return null;
   try {
     const value = JSON.parse(
-      line.slice(INSTALLATION_MARKER.length),
+      line.slice(marker.length),
     ) as Partial<InstalledHost>;
     if (
       Number.isInteger(value.protocolVersion) &&
       Number.isInteger(value.revision) &&
       typeof value.nativeHostPath === 'string' &&
-      isAbsolute(value.nativeHostPath) &&
+      isPlatformAbsolute(value.nativeHostPath, platform) &&
       typeof value.nodePath === 'string' &&
-      isAbsolute(value.nodePath)
+      isPlatformAbsolute(value.nodePath, platform)
     )
       return value as InstalledHost;
   } catch {
@@ -282,20 +352,18 @@ const MAX_STORAGE_FILE_BYTES = 8 * 1024 * 1024;
  * verbatim. Unmatched ids are omitted, so callers keep their fallback.
  */
 export async function describeChromeProfiles(
-  options: Pick<NativeHostInstallOptions, 'homeDir' | 'platform'>,
+  options: Pick<
+    NativeHostInstallOptions,
+    'homeDir' | 'localAppData' | 'platform'
+  >,
   instanceIds: readonly string[],
 ): ReturnType<ChromeProfileDescriber> {
   const described: Awaited<ReturnType<ChromeProfileDescriber>> = new Map();
   if (instanceIds.length === 0) return described;
   const platform = options.platform ?? process.platform;
   if (!NATIVE_HOST_SUPPORTED_PLATFORMS.includes(platform)) return described;
-  const { manifestPaths } = resolveOptions({
-    ...options,
-    nativeHostPath: '/unused',
-    nodePath: '/unused',
-  });
-  for (const manifestPath of manifestPaths) {
-    const browserRoot = dirname(dirname(manifestPath));
+  const browserRoots = browserProfileRoots(options, platform);
+  for (const browserRoot of browserRoots) {
     const localState = await readExistingFile(join(browserRoot, 'Local State'))
       .then((contents) =>
         contents === null
@@ -347,9 +415,54 @@ export async function describeChromeProfiles(
   return described;
 }
 
+function browserProfileRoots(
+  options: Pick<NativeHostInstallOptions, 'homeDir' | 'localAppData'>,
+  platform: NodeJS.Platform,
+): string[] {
+  const homeDir = resolve(options.homeDir ?? nativeHostInstallHome());
+  if (platform === 'win32') {
+    const localAppData = resolveWindowsLocalAppData(options, homeDir);
+    return [
+      join(localAppData, 'Google', 'Chrome', 'User Data'),
+      join(localAppData, 'Google', 'Chrome for Testing', 'User Data'),
+      join(localAppData, 'Chromium', 'User Data'),
+      join(localAppData, 'Microsoft', 'Edge', 'User Data'),
+    ];
+  }
+  if (platform === 'darwin') {
+    return [
+      join(homeDir, 'Library/Application Support/Google/Chrome'),
+      join(homeDir, 'Library/Application Support/Google/Chrome for Testing'),
+      join(homeDir, 'Library/Application Support/Chromium'),
+    ];
+  }
+  return [
+    join(homeDir, '.config/google-chrome'),
+    join(homeDir, '.config/google-chrome-for-testing'),
+    join(homeDir, '.config/chromium'),
+  ];
+}
+
+function resolveWindowsLocalAppData(
+  options: Pick<NativeHostInstallOptions, 'homeDir' | 'localAppData'>,
+  homeDir: string,
+): string {
+  if (options.localAppData?.trim()) return resolve(options.localAppData.trim());
+  if (
+    process.platform === 'win32' &&
+    process.env['LOCALAPPDATA']?.trim() &&
+    (options.homeDir === undefined ||
+      samePlatformPath(homeDir, homedir(), 'win32'))
+  ) {
+    return resolve(process.env['LOCALAPPDATA'].trim());
+  }
+  return join(homeDir, 'AppData', 'Local');
+}
+
 function browserLabel(browserRoot: string): string {
   if (/Chrome for Testing|google-chrome-for-testing/.test(browserRoot))
     return 'Chrome for Testing';
+  if (/Microsoft[/\\]Edge/i.test(browserRoot)) return 'Edge';
   if (/chromium/i.test(browserRoot)) return 'Chromium';
   return 'Chrome';
 }
@@ -362,22 +475,40 @@ export function nativeHostInstallHome(
 }
 
 function resolveOptions(options: NativeHostInstallOptions): {
+  platform: NodeJS.Platform;
   nativeHostPath: string;
   nodePath: string;
   launcherPath: string;
+  manifestFilePath?: string;
   manifestPaths: string[];
+  registry?: WindowsRegistry;
 } {
   const platform = options.platform ?? process.platform;
   if (!NATIVE_HOST_SUPPORTED_PLATFORMS.includes(platform)) {
     throw new Error(
-      'Automatic Native Messaging installation supports macOS and Linux',
+      'Automatic Native Messaging installation supports macOS, Linux and Windows',
     );
   }
   const homeDir = resolve(options.homeDir ?? nativeHostInstallHome());
   const nativeHostPath = options.nativeHostPath;
   const nodePath = options.nodePath ?? process.execPath;
-  if (!isAbsolute(nativeHostPath) || !isAbsolute(nodePath)) {
+  if (
+    !isPlatformAbsolute(nativeHostPath, platform) ||
+    !isPlatformAbsolute(nodePath, platform)
+  ) {
     throw new Error('Native Host and Node paths must be absolute');
+  }
+  if (platform === 'win32') {
+    const baseDir = join(homeDir, '.qwen', 'browser-use');
+    return {
+      platform,
+      nativeHostPath,
+      nodePath,
+      launcherPath: join(baseDir, 'host.cmd'),
+      manifestFilePath: join(baseDir, MANIFEST_FILE),
+      manifestPaths: [...WINDOWS_REGISTRY_KEYS],
+      registry: options.registry ?? createWindowsRegistry(),
+    };
   }
   const manifestRoots =
     platform === 'darwin'
@@ -392,6 +523,7 @@ function resolveOptions(options: NativeHostInstallOptions): {
           '.config/chromium/NativeMessagingHosts',
         ];
   return {
+    platform,
     nativeHostPath,
     nodePath,
     // Not `native-host.sh`: protocol 2 installers own and rewrite that path.
@@ -417,12 +549,36 @@ async function writeManifests(
       null,
       2,
     ) + '\n';
+  if (resolved.platform === 'win32') {
+    const manifestFile = resolved.manifestFilePath!;
+    const existing = await readExistingFile(manifestFile);
+    if (
+      existing !== null &&
+      !isOwnedManifest(existing, resolved.launcherPath, 'win32')
+    ) {
+      return;
+    }
+    await mkdir(dirname(manifestFile), { recursive: true, mode: 0o700 });
+    await atomicWrite(manifestFile, manifest, 0o600, existing);
+    const registry = resolved.registry!;
+    for (const keyPath of resolved.manifestPaths) {
+      const existingTarget = await registry.getDefaultValue(keyPath);
+      if (
+        existingTarget !== null &&
+        !samePlatformPath(existingTarget, manifestFile, 'win32')
+      ) {
+        continue;
+      }
+      await registry.setDefaultValue(keyPath, manifestFile);
+    }
+    return;
+  }
   for (const manifestPath of resolved.manifestPaths) {
     const existing = await readExistingFile(manifestPath);
     if (
       existing === null
         ? !(await pathExists(dirname(dirname(manifestPath))))
-        : !isOwnedManifest(existing, resolved.launcherPath)
+        : !isOwnedManifest(existing, resolved.launcherPath, resolved.platform)
     )
       continue;
     await mkdir(dirname(manifestPath), { recursive: true });
@@ -430,13 +586,18 @@ async function writeManifests(
   }
 }
 
-function isOwnedManifest(contents: string, launcherPath: string): boolean {
+function isOwnedManifest(
+  contents: string,
+  launcherPath: string,
+  platform: NodeJS.Platform,
+): boolean {
   try {
     const value = JSON.parse(contents) as Record<string, unknown>;
     return (
       value['name'] === CHROME_NATIVE_HOST_NAME &&
       value['type'] === 'stdio' &&
-      value['path'] === launcherPath &&
+      typeof value['path'] === 'string' &&
+      samePlatformPath(value['path'], launcherPath, platform) &&
       Array.isArray(value['allowed_origins']) &&
       value['allowed_origins'].length > 0 &&
       // A registration listing only some of our origins is an older install of
@@ -450,8 +611,128 @@ function isOwnedManifest(contents: string, launcherPath: string): boolean {
   }
 }
 
-function isOwnedLauncher(contents: string): boolean {
+function isOwnedLauncher(contents: string, platform: NodeJS.Platform): boolean {
+  if (platform === 'win32') {
+    return /^@echo off\r?\nREM qwen-browser-use native host\r?\n/.test(
+      contents,
+    );
+  }
   return contents.startsWith('#!/bin/sh\n' + LAUNCHER_MARKER + '\n');
+}
+
+function buildLauncherContents(
+  platform: NodeJS.Platform,
+  nodePath: string,
+  installedHostPath: string,
+  installation: InstalledHost,
+): string {
+  if (platform === 'win32') {
+    return [
+      '@echo off',
+      WIN_LAUNCHER_MARKER,
+      WIN_INSTALLATION_MARKER + JSON.stringify(installation),
+      `${cmdQuote(nodePath)} ${cmdQuote(installedHostPath)} %*`,
+      '',
+    ].join('\r\n');
+  }
+  return [
+    '#!/bin/sh',
+    LAUNCHER_MARKER,
+    INSTALLATION_MARKER + JSON.stringify(installation),
+    'exec ' +
+      shellQuote(nodePath) +
+      ' ' +
+      shellQuote(installedHostPath) +
+      ' "$@"',
+    '',
+  ].join('\n');
+}
+
+function isPlatformAbsolute(value: string, platform: NodeJS.Platform): boolean {
+  return isAbsolute(value) || (platform === 'win32' && win32.isAbsolute(value));
+}
+
+function samePlatformPath(
+  left: string,
+  right: string,
+  platform: NodeJS.Platform,
+): boolean {
+  if (platform !== 'win32') return left === right;
+  const normalize = (value: string) =>
+    (win32.isAbsolute(value) ? win32.normalize(value) : resolve(value))
+      .replaceAll('/', '\\')
+      .toLowerCase();
+  return normalize(left) === normalize(right);
+}
+
+/**
+ * Parse `reg.exe query <key> /ve` output across Windows locales where the
+ * unnamed default value label and "(value not set)" placeholder are localized.
+ */
+export function parseWindowsRegDefaultOutput(stdout: string): string | null {
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const match = /^\s+[^\r\n]+?\s+REG_(?:EXPAND_)?SZ\s+(.+)$/.exec(rawLine);
+    if (!match) continue;
+    const value = match[1]!.trim();
+    if (!value || /^\([^/\\:]+\)$/.test(value)) return null;
+    return value;
+  }
+  return null;
+}
+
+function isRegNotFoundError(error: unknown): boolean {
+  const err = error as
+    | (Omit<NodeJS.ErrnoException, 'code'> & {
+        code?: number | string;
+        stderr?: string;
+      })
+    | undefined;
+  if (err?.code !== 1) return false;
+  const stderr = typeof err.stderr === 'string' ? err.stderr : '';
+  return !/access is denied|拒绝访问/i.test(stderr);
+}
+
+function createWindowsRegistry(): WindowsRegistry {
+  const regExe = `${process.env['SystemRoot'] || 'C:\\Windows'}\\System32\\reg.exe`;
+  return {
+    async getDefaultValue(keyPath: string): Promise<string | null> {
+      try {
+        const { stdout } = await execFileAsync(
+          regExe,
+          ['query', keyPath, '/ve'],
+          {
+            windowsHide: true,
+          },
+        );
+        return parseWindowsRegDefaultOutput(stdout);
+      } catch (error) {
+        if (isRegNotFoundError(error)) return null;
+        throw error;
+      }
+    },
+    async setDefaultValue(keyPath: string, value: string): Promise<void> {
+      if (value.endsWith('\\')) {
+        throw new Error(
+          `Windows registry value must not end with a backslash: ${value}`,
+        );
+      }
+      await execFileAsync(
+        regExe,
+        ['add', keyPath, '/ve', '/t', 'REG_SZ', '/d', value, '/f'],
+        { windowsHide: true },
+      );
+    },
+    async deleteKey(keyPath: string): Promise<void> {
+      try {
+        await execFileAsync(regExe, ['delete', keyPath, '/f'], {
+          windowsHide: true,
+        });
+      } catch (error) {
+        if (isRegNotFoundError(error)) return;
+        throw error;
+      }
+    },
+  };
 }
 
 async function readExistingFile(path: string): Promise<string | null> {
@@ -470,7 +751,10 @@ async function atomicWrite(
   existingContents: string | null,
 ): Promise<void> {
   if (existingContents === contents) {
-    if (((await stat(target)).mode & 0o777) !== mode) {
+    if (
+      process.platform !== 'win32' &&
+      ((await stat(target)).mode & 0o777) !== mode
+    ) {
       await chmod(target, mode);
     }
     return;
@@ -478,7 +762,7 @@ async function atomicWrite(
   const temporary = target + '.' + randomUUID() + '.tmp';
   try {
     await writeFile(temporary, contents, { mode });
-    await chmod(temporary, mode);
+    if (process.platform !== 'win32') await chmod(temporary, mode);
     await rename(temporary, target);
   } finally {
     await rm(temporary, { force: true });
@@ -497,4 +781,11 @@ async function pathExists(
 
 function shellQuote(value: string): string {
   return "'" + value.replaceAll("'", "'\\''") + "'";
+}
+
+function cmdQuote(value: string): string {
+  if (/["\r\n\0]/.test(value)) {
+    throw new Error(`Unsupported character in Windows launcher path: ${value}`);
+  }
+  return '"' + value.replaceAll('%', '%%') + '"';
 }

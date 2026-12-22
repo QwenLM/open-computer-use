@@ -16,10 +16,10 @@ in [Git history](https://github.com/QwenLM/open-computer-use/tree/f238d1bc85b53b
 
 | Component                                 | Entry point                                                     | Version |
 | ----------------------------------------- | --------------------------------------------------------------- | ------- |
-| Native desktop runtime, CLI and MCP       | [cua-driver](packages/cua-driver/README.md)                     | 0.33.0  |
-| TypeScript Computer Use SDK               | [@qwen-code/cua-sdk](packages/cua-driver/typescript/README.md)  | 0.33.0  |
-| Browser Use SDK and native messaging host | [@qwen-code/browser-use](packages/browser-use/README.md)        | 0.33.0  |
-| Persistent JavaScript MCP server          | [@qwen-code/node-repl-mcp](packages/node-repl/README.md)        | 0.33.0  |
+| Native desktop runtime, CLI and MCP       | [cua-driver](packages/cua-driver/README.md)                     | 0.33.1  |
+| TypeScript Computer Use SDK               | [@qwen-code/cua-sdk](packages/cua-driver/typescript/README.md)  | 0.33.1  |
+| Browser Use SDK and native messaging host | [@qwen-code/browser-use](packages/browser-use/README.md)        | 0.33.1  |
+| Persistent JavaScript MCP server          | [@qwen-code/node-repl-mcp](packages/node-repl/README.md)        | 0.33.1  |
 | Chrome extension                          | [@qwen-code/chrome-bridge](packages/chrome-extension/README.md) | 0.26.7  |
 | Python SDK                                | [cua-driver Python](packages/cua-driver/python/README.md)       | 0.20.0  |
 
@@ -86,8 +86,8 @@ See [contributing](CONTRIBUTING.md), [architecture](docs/ARCHITECTURE.md) and
 ## Platform and release status
 
 Desktop automation supports macOS, Windows and Linux X11/XWayland. Native Wayland
-is not supported. Browser Use native-host registration currently supports macOS
-and Linux; Windows Browser Use registration is not implemented.
+is not supported. Browser Use native-host registration supports macOS, Linux and
+Windows (Chrome, Chromium/Chrome for Testing and Edge).
 
 The 0.28 development snapshot has an unresolved macOS native crash investigation.
 Migration validation does not establish that this crash is fixed. Public npm

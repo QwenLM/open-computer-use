@@ -60,13 +60,14 @@ welcome screen for the chat UI automatically.
 Browser Use runs through the standalone [Node REPL MCP server](../node-repl/README.md)
 or [Browser Use SDK](../browser-use/README.md). Install this Chrome extension in
 the profile to control. The Qwen daemon and Web Shell are optional clients.
-On macOS and Linux, the first browser task automatically registers the shared
-Native Messaging host in the user's installation directory. The SDK can finish
-this local setup before the extension connects; it verifies the live connection
-and protocol instead of reading Chrome's extension preferences. If it cannot
-connect, open Chrome and install or enable the extension in the intended profile,
-then retry. Later sessions reuse an installed Host of the same protocol, and a
-Host installed by a newer SDK is never downgraded. In a built checkout, run
+On macOS, Linux and Windows, the first browser task automatically registers the
+shared Native Messaging host in the user's installation directory (and under
+`HKCU` for Chrome, Chromium/Chrome for Testing and Edge on Windows). The SDK can
+finish this local setup before the extension connects; it verifies the live
+connection and protocol instead of reading Chrome's extension preferences. If it
+cannot connect, open Chrome and install or enable the extension in the intended
+profile, then retry. Later sessions reuse an installed Host of the same protocol,
+and a Host installed by a newer SDK is never downgraded. In a built checkout, run
 `node packages/browser-use/dist/scripts/native-host-setup.js status` from the
 repository root to inspect the installation, `install` to switch it to this
 SDK's Host from the next Host start, or `uninstall` to remove files owned by

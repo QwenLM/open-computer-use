@@ -73,4 +73,4 @@ export interface CuaRuntime {
   getState(options?: CallOptions & { emit?: boolean }): Promise<string>;
   getApp(selector: string, options?: ObservationOptions): Promise<RuntimeApp>;
 }
-export function createCua(output: RuntimeOutput, options?: { computer?: ComputerUse }): CuaRuntime;
+export function createCua(output: RuntimeOutput, options?: { computer?: ComputerUse; browserEnabled?: boolean }): CuaRuntime;

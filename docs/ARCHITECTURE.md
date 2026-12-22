@@ -27,7 +27,7 @@ decisions and shutdown ownership in their existing layers.
 The Windows UIAccess worker is an optional authenticated internal hop; ordinary
 Windows input does not require it. It is not a public client transport. macOS UI
 surfaces require their main-thread host. Browser native messaging registration
-is currently available on macOS/Linux; native Linux desktop support requires
+is available on macOS, Linux and Windows; native Linux desktop support requires
 X11 or XWayland.
 
 The extension retains its existing sidepanel and optional Qwen daemon protocol.

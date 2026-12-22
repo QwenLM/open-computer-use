@@ -73,9 +73,10 @@ const startupTimer = setTimeout(() => void shutdown(1), 10_000);
 // extension no longer launches. Greet each new such listener once with this
 // protocol's hello so it reports that Qwen Code must be updated instead of a
 // generic connection timeout.
-const legacySocketPath = overridden
-  ? undefined
-  : join(dirname(directory), 'bridge.sock');
+const legacySocketPath =
+  overridden || process.platform === 'win32'
+    ? undefined
+    : join(dirname(directory), 'bridge.sock');
 let legacyTimer: NodeJS.Timeout | undefined;
 let greetedLegacySocket: string | undefined;
 

@@ -14,10 +14,10 @@ TypeScript/Python SDK、持久 JavaScript MCP 服务和 Chrome 扩展，可独�
 
 | 组件                                     | 入口                                                            | 版本   |
 | ---------------------------------------- | --------------------------------------------------------------- | ------ |
-| 原生桌面运行时、CLI 与 MCP               | [cua-driver](packages/cua-driver/README.md)                     | 0.33.0 |
-| TypeScript Computer Use SDK              | [@qwen-code/cua-sdk](packages/cua-driver/typescript/README.md)  | 0.33.0 |
-| Browser Use SDK 与 Native Messaging Host | [@qwen-code/browser-use](packages/browser-use/README.md)        | 0.33.0 |
-| 持久 JavaScript MCP 服务                 | [@qwen-code/node-repl-mcp](packages/node-repl/README.md)        | 0.33.0 |
+| 原生桌面运行时、CLI 与 MCP               | [cua-driver](packages/cua-driver/README.md)                     | 0.33.1 |
+| TypeScript Computer Use SDK              | [@qwen-code/cua-sdk](packages/cua-driver/typescript/README.md)  | 0.33.1 |
+| Browser Use SDK 与 Native Messaging Host | [@qwen-code/browser-use](packages/browser-use/README.md)        | 0.33.1 |
+| 持久 JavaScript MCP 服务                 | [@qwen-code/node-repl-mcp](packages/node-repl/README.md)        | 0.33.1 |
 | Chrome 扩展                              | [@qwen-code/chrome-bridge](packages/chrome-extension/README.md) | 0.26.7 |
 | Python SDK                               | [cua-driver Python](packages/cua-driver/python/README.md)       | 0.20.0 |
 
@@ -79,7 +79,7 @@ npm run check:native
 ## 平台与发布状态
 
 桌面自动化支持 macOS、Windows 和 Linux X11/XWayland，不支持原生 Wayland。
-Browser Use 的 Native Host 注册目前支持 macOS/Linux，尚未实现 Windows 注册。
+Browser Use 的 Native Host 注册支持 macOS、Linux 和 Windows（Chrome、Chromium/Chrome for Testing 与 Edge）。
 
 0.28 开发快照中的 macOS 原生崩溃问题仍在调查，迁移验证不代表该问题已修复。
 使用发布安装命令前，需先配置新仓库的签名与 npm trusted publisher，并实际发布

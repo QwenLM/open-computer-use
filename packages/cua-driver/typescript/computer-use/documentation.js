@@ -8,7 +8,17 @@ const platformGuidance = {
     'Linux: only X11 applications are supported. Use "CTRL" for standard shortcuts. The server must inherit DISPLAY, XAUTHORITY and desktop accessibility bus variables.',
 };
 
-export function documentation(platform = process.platform) {
+export function isBrowserDisabled(
+  env = typeof process !== 'undefined' ? process.env : undefined,
+) {
+  const value = env?.QWEN_CUA_DISABLE_BROWSER?.trim().toLowerCase();
+  return value === '1' || value === 'true' || value === 'yes';
+}
+
+export function documentation(
+  platform = process.platform,
+  { browserEnabled = !isBrowserDisabled() } = {},
+) {
   const isMac = platform === 'darwin';
   const isWin = platform === 'win32';
   const modKey = isMac ? 'CMD' : 'CTRL';
@@ -77,9 +87,13 @@ export function documentation(platform = process.platform) {
     '  getApp(selector: string, options?: StateOptions): Promise<App>;',
     '  rewriteDocumentation(): string;',
     '  readonly desktop: Desktop;',
-    '  getBrowser(selector?: string | { id: string }): Promise<Browser>;',
-    '  getTab(reference: string | { url: string }, options?: { browser?: string | { id: string } }): Promise<BrowserTab>;',
-    '  createBrowserTab(browser?: string | { id: string }, url?: string): Promise<BrowserTab>;',
+    ...(browserEnabled
+      ? [
+          '  getBrowser(selector?: string | { id: string }): Promise<Browser>;',
+          '  getTab(reference: string | { url: string }, options?: { browser?: string | { id: string } }): Promise<BrowserTab>;',
+          '  createBrowserTab(browser?: string | { id: string }, url?: string): Promise<BrowserTab>;',
+        ]
+      : []),
     '};',
     '```',
     '',
@@ -93,9 +107,13 @@ export function documentation(platform = process.platform) {
     '- Actions return `undefined` when they succeed. If delivery could not be confirmed, one advisory line lists those actions before the next displayed observation or at the end of the call. Errors carry `code`, `delivery` and `retry`; retry only when `retry === "safe"`. Do not parse message text.',
     '- Persist until the request is fully completed end-to-end. Attempting an action is not completion: verify that the returned UI state visibly shows the requested result. If an action leaves the state unchanged, try another approach. Respond only after the requested state is visibly present, or explain a concrete blocker.',
     '',
-    '## Desktop & Browser',
+    browserEnabled ? '## Desktop & Browser' : '## Desktop',
     `- For an explicit foreground desktop task, call \`await cua.desktop.getScreenshot()\` first, then use \`cua.desktop.click({x,y})\`, \`doubleClick\`, \`rightClick\`, \`scroll\`, \`drag\`, \`typeText\`, \`pressKey\`, or \`hotkey(${switchChord})\`. Do NOT call \`pressKey\` while holding a key via \`keyDown\`; to hold a modifier during a click use \`try { await cua.desktop.keyDown("shift"); await cua.desktop.click({x,y}); } finally { await cua.desktop.keyUp("shift"); }\`.`,
-    '- Browser: `var browser = await cua.getBrowser("Chrome")` displays its documentation and tabs; `var tab = await cua.getTab(tabId, { browser: "Chrome" })` or `cua.getTab({ url }, { browser: "Chrome" })` displays its DOM snapshot; `cua.createBrowserTab("Chrome", url)` opens a tab. Browser tabs keep their browser-use SDK handles (`browser.tabs/user`, `tab.playwright/cua/dom_cua`). Read the selected browser documentation before acting.',
+    ...(browserEnabled
+      ? [
+          '- Browser: `var browser = await cua.getBrowser("Chrome")` displays its documentation and tabs; `var tab = await cua.getTab(tabId, { browser: "Chrome" })` or `cua.getTab({ url }, { browser: "Chrome" })` displays its DOM snapshot; `cua.createBrowserTab("Chrome", url)` opens a tab. Browser tabs keep their browser-use SDK handles (`browser.tabs/user`, `tab.playwright/cua/dom_cua`). Read the selected browser documentation before acting.',
+        ]
+      : []),
     '',
     '## Output',
     '- Use `js` for GUI interaction and in-memory processing. For local commands or workspace searches, prefer dedicated tools when available.',

@@ -1,3 +1,11 @@
+# 0.33.1 (unreleased)
+
+- Add Windows (`win32`) Browser Use Native Messaging Host registration (`host.cmd`, `com.qwen.browser_use.json`, and per-user `HKCU` registry entries for Google Chrome, Chromium/Chrome for Testing, and Microsoft Edge), locale-agnostic `reg.exe` parsing, ownership preservation, protocol downgrade checks, and Windows browser profile descriptions.
+- Fix Windows stale host cleanup in `discovery.ts` (avoiding `process.getuid()` and POSIX socket checks on Named Pipes), skip legacy protocol-2 Unix `bridge.sock` probing on `win32`, and align unsupported-platform transport diagnostics with `NATIVE_HOST_SUPPORTED_PLATFORMS`.
+- Clarify `@qwen-code/cua-sdk` empty browser inventory errors (retaining `Available browsers: []` while distinguishing extension + Native Messaging setup from CDP ports) and add `QWEN_CUA_DISABLE_BROWSER` / `createCua({ browserEnabled: false })` opt-out gating.
+
+See [design notes](../../../docs/design/windows-browser-use-native-host.md) and [release preparation history](../../../docs/histories/2026-12-17-release-0.33.1-preparation.md).
+
 # 0.33.0 (unreleased)
 
 - Resolve running applications before requesting the complete installed inventory. Preserve platform launcher aliases, full discovery, and cold-launch behavior across macOS, Windows, and Linux.

@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createServer, type Server } from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import {
@@ -17,6 +18,7 @@ import {
   type ChromeProfileEndpoint,
 } from './discovery.js';
 import {
+  CHROME_BRIDGE_PROTOCOL_VERSION,
   defaultChromeBridgeSocketDirectory,
   defaultChromeBridgeSocketPath,
 } from './protocol.js';
@@ -244,3 +246,45 @@ test.skipIf(process.platform === 'win32')(
       expect(fs.statSync(created).mode & 0o777).toBe(0o700);
   },
 );
+
+test('removes stale Windows host records without calling process.getuid', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'qbu-win-disc-'));
+  roots.push(directory);
+  const platformSpy = vi
+    .spyOn(process, 'platform', 'get')
+    .mockReturnValue('win32');
+  const getuidDesc = Object.getOwnPropertyDescriptor(process, 'getuid');
+  Object.defineProperty(process, 'getuid', {
+    value: undefined,
+    configurable: true,
+    writable: true,
+  });
+  vi.stubEnv('QWEN_BROWSER_USE_SOCKET_PATH', '');
+  vi.stubEnv('USERNAME', 'alice');
+  try {
+    const hostInstanceId = randomUUID();
+    const recordPath = path.join(directory, `${hostInstanceId}.json`);
+    const socketPath = profileSocketPath(directory, hostInstanceId);
+    fs.writeFileSync(
+      recordPath,
+      JSON.stringify({
+        extensionInstanceId: 'ext-win-stale',
+        hostInstanceId,
+        protocolVersion: CHROME_BRIDGE_PROTOCOL_VERSION,
+        extensionProtocolVersion: CHROME_BRIDGE_PROTOCOL_VERSION,
+        socketPath,
+        pid: 999_999_999,
+      }),
+    );
+    expect(await discoverChromeProfiles(directory)).toEqual([]);
+    expect(fs.existsSync(recordPath)).toBe(false);
+  } finally {
+    platformSpy.mockRestore();
+    if (getuidDesc) {
+      Object.defineProperty(process, 'getuid', getuidDesc);
+    } else {
+      delete (process as { getuid?: unknown }).getuid;
+    }
+    vi.unstubAllEnvs();
+  }
+});
