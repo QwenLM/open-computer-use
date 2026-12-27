@@ -1930,8 +1930,14 @@ impl Tool for GetWindowStateTool {
                     // node whose msaa_role is Some came from the MSAA
                     // walker, so the entire snapshot must Drop via
                     // IAccessible and click must dispatch through MSAA.
-                    let bindings_transferred =
-                        !observation_only && (tr.complete || (!is_msaa && tr.read_complete()));
+                    // MSAA snapshots never claim cross-revision RuntimeId
+                    // stability (`revision_capture_complete` stays gated on
+                    // `!is_msaa`), but non-empty MSAA walks still retain live
+                    // `SnapshotKind::Msaa` element tokens for the current turn.
+                    let bindings_transferred = !observation_only
+                        && (tr.complete
+                            || (!is_msaa && tr.read_complete())
+                            || (is_msaa && !tr.nodes.is_empty()));
                     let snapshot_id = bindings_transferred.then(|| {
                         let kind = if is_msaa {
                             crate::uia::cache::SnapshotKind::Msaa

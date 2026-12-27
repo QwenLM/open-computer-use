@@ -84,6 +84,13 @@ impl ObservationWalkBudget {
         self.exhausted |= started.elapsed() >= OBSERVATION_WALK_BUDGET;
         !self.exhausted
     }
+
+    fn remaining(&self) -> Duration {
+        match self.started {
+            Some(started) => OBSERVATION_WALK_BUDGET.saturating_sub(started.elapsed()),
+            None => OBSERVATION_WALK_BUDGET,
+        }
+    }
 }
 
 // Historical aliases — referenced by the thin `walk_cached` shim that
@@ -559,6 +566,40 @@ unsafe fn build_cache_request(
     Ok(cache_req)
 }
 
+/// Lightweight root-only cache request without pattern queries.
+///
+/// Some Qt / Win32 modal dialogs (e.g. FreeCAD File/Preferences/Export dialogs)
+/// time out or fail COM pattern queries when the root HWND is fetched with the
+/// full 21-property / 8-pattern `CacheRequest`. Falling back to a minimal
+/// window-property request lets `ControlViewWalker` descend into the dialog's
+/// children instead of returning an empty tree.
+unsafe fn build_lightweight_root_cache_request(
+    automation: &IUIAutomation,
+    collect_runtime_ids: bool,
+) -> windows::core::Result<IUIAutomationCacheRequest> {
+    let cache_req = automation.CreateCacheRequest()?;
+    for prop in &[
+        UIA_ControlTypePropertyId,
+        UIA_NamePropertyId,
+        UIA_AutomationIdPropertyId,
+        UIA_IsEnabledPropertyId,
+        UIA_HasKeyboardFocusPropertyId,
+        UIA_IsOffscreenPropertyId,
+        UIA_BoundingRectanglePropertyId,
+        UIA_WindowIsModalPropertyId,
+    ] {
+        let _ = cache_req.AddProperty(*prop);
+    }
+    if collect_runtime_ids {
+        let _ = cache_req.AddProperty(UIA_RuntimeIdPropertyId);
+    }
+    let _ = cache_req.SetTreeScope(TreeScope_Element);
+    if let Ok(ctrl_cond) = automation.ControlViewCondition() {
+        let _ = cache_req.SetTreeFilter(&ctrl_cond);
+    }
+    Ok(cache_req)
+}
+
 unsafe fn walk_tree_initialized(
     hwnd: u64,
     query: Option<&str>,
@@ -627,35 +668,54 @@ unsafe fn walk_tree_initialized(
         return crate::msaa::walk_msaa_tree(hwnd);
     }
 
-    // Resolve and cache the root in a single COM round-trip, with fallback to
-    // ElementFromHandle + bounded refresh retry on transient errors.
+    // Resolve and cache the root in a single COM round-trip, with bounded
+    // fallback to:
+    //   1. `ElementFromHandle` + one retry with the full cache request;
+    //   2. a lightweight window-property cache request (no pattern queries) so
+    //      Qt/Win32 modal dialogs that reject or stall pattern queries on the
+    //      root HWND can still be walked;
+    //   3. bounded MSAA (`oleacc.dll`) fallback when UIA root resolution fails
+    //      outright, so modal dialogs return actionable elements instead of an
+    //      empty tree.
+    let lightweight_root_cache =
+        build_lightweight_root_cache_request(&automation, collect_runtime_ids).ok();
     let root_cached = match automation.ElementFromHandleBuildCache(hwnd_win, &cache_req) {
         Ok(e) => e,
-        Err(_) => match automation.ElementFromHandle(hwnd_win) {
-            Ok(uncached) => match refresh_element(&uncached, &cache_req) {
+        Err(_) => {
+            let resolved = match automation.ElementFromHandle(hwnd_win) {
+                Ok(uncached) => refresh_root_element(
+                    &uncached,
+                    &cache_req,
+                    lightweight_root_cache.as_ref(),
+                ),
+                Err(e) => Err(e),
+            };
+            match resolved {
                 Ok(cached) => cached,
                 Err(e) => {
+                    let mut msaa = crate::msaa::walk_msaa_tree_bounded(
+                        hwnd,
+                        Duration::from_secs(3),
+                    );
+                    if !msaa.nodes.is_empty() {
+                        if let Some(q) = query {
+                            msaa.tree_markdown = filter_tree(&msaa.tree_markdown, q);
+                        }
+                        msaa.incomplete_notes
+                            .insert(0, "uia_root_fallback_msaa".into());
+                        return msaa;
+                    }
                     return UiaTreeResult {
-                        tree_markdown: format!("ElementFromHandle cache refresh failed: {e}"),
+                        tree_markdown: format!("ElementFromHandle failed: {e}"),
                         nodes: Vec::new(),
                         backend: UiaBackend::Uia,
                         complete: false,
                         truncated: false,
                         incomplete_notes: vec!["uia_target_resolution_failed".into()],
-                    }
-                }
-            },
-            Err(e) => {
-                return UiaTreeResult {
-                    tree_markdown: format!("ElementFromHandle failed: {e}"),
-                    nodes: Vec::new(),
-                    backend: UiaBackend::Uia,
-                    complete: false,
-                    truncated: false,
-                    incomplete_notes: vec!["uia_target_resolution_failed".into()],
+                    };
                 }
             }
-        },
+        }
     };
     let walker = match automation.ControlViewWalker() {
         Ok(walker) => walker,
@@ -758,6 +818,26 @@ unsafe fn walk_tree_initialized(
                     status = fallback_status;
                 } else {
                     release_walk_nodes(fallback_nodes);
+                }
+            }
+            // If both UIA ElementFromHandle and desktop-root PID walk produced
+            // zero actionable elements (e.g. Qt/Win32 modal dialogs whose UIA
+            // child enumeration failed), try a bounded MSAA walk before giving
+            // up with an empty tree.
+            if nodes.iter().all(|n| n.element_index.is_none()) && !budget.exhausted {
+                let msaa_budget = budget.remaining().min(Duration::from_secs(3));
+                if !msaa_budget.is_zero() {
+                    let mut msaa = crate::msaa::walk_msaa_tree_bounded(hwnd, msaa_budget);
+                    if msaa.nodes.iter().any(|n| n.element_index.is_some()) {
+                        release_walk_nodes(nodes);
+                        if let Some(q) = query {
+                            msaa.tree_markdown = filter_tree(&msaa.tree_markdown, q);
+                        }
+                        msaa.incomplete_notes
+                            .insert(0, "uia_empty_fallback_msaa".into());
+                        return msaa;
+                    }
+                    settle_node_bindings(&mut msaa.nodes, UiaBackend::Msaa, false);
                 }
             }
         } else {
@@ -1208,6 +1288,21 @@ unsafe fn walk_incremental_bounded(
     }
 }
 
+unsafe fn refresh_root_element(
+    element: &IUIAutomationElement,
+    full_cache_req: &IUIAutomationCacheRequest,
+    lightweight_cache_req: Option<&IUIAutomationCacheRequest>,
+) -> windows::core::Result<IUIAutomationElement> {
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    match element.BuildUpdatedCache(full_cache_req) {
+        Ok(cached) => Ok(cached),
+        Err(full_err) => match lightweight_cache_req {
+            Some(light_req) => element.BuildUpdatedCache(light_req).or(Err(full_err)),
+            None => Err(full_err),
+        },
+    }
+}
+
 unsafe fn refresh_element(
     element: &IUIAutomationElement,
     cache_req: &IUIAutomationCacheRequest,
@@ -1253,6 +1348,7 @@ mod cached_children_tests {
         budget.started = Some(Instant::now() - OBSERVATION_WALK_BUDGET);
         assert!(!budget.admit());
         assert!(budget.exhausted);
+        assert!(budget.remaining().is_zero());
         // Once exhausted, subsequent checks stay false.
         assert!(!budget.admit());
     }
