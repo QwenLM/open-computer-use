@@ -1,3 +1,10 @@
+# 0.33.2 (unreleased)
+
+- Improve Windows UIA modal-dialog and transient empty-tree recovery (`platform-windows`): fall back to a lightweight window-property root cache request (without pattern queries) when full `ElementFromHandleBuildCache` fails, fall back to bounded MSAA (`oleacc.dll`) when UIA root resolution fails or yields zero actionable elements, add a cooperative wall-clock budget to MSAA traversal, and retain live `SnapshotKind::Msaa` element bindings for non-empty MSAA observations while keeping cross-revision RuntimeId stability UIA-only.
+- Improve macOS AX tree traversal (`platform-macos`): collapse pure unnamed layout wrappers (`AXGroup`, `AXScrollArea`, `AXLayoutArea`, `AXUnknown`) during `WalkMode::AppWindow` traversal (bounded by raw depth and raw node safety caps, mirroring Windows UIA) so deeply nested Chromium/Electron DOMs (such as VS Code) no longer hit `max_depth` / `max_elements` early and emit spurious `capture_incomplete` warnings; and filter boilerplate web-display actions (`AXShowMenu`, `AXScrollToVisible`) on non-interactive web display/layout nodes in `WalkMode::Legacy` so native `get_window_state` does not inflate `structuredContent.elements` with thousands of non-interactive text nodes.
+
+See [release preparation history](../../../docs/histories/2026-12-27-release-0.33.2-preparation.md).
+
 # 0.33.1 (unreleased)
 
 - Add Windows (`win32`) Browser Use Native Messaging Host registration (`host.cmd`, `com.qwen.browser_use.json`, and per-user `HKCU` registry entries for Google Chrome, Chromium/Chrome for Testing, and Microsoft Edge), locale-agnostic `reg.exe` parsing, ownership preservation, protocol downgrade checks, and Windows browser profile descriptions.
