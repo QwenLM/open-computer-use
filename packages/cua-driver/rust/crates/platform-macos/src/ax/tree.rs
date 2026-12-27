@@ -240,6 +240,71 @@ fn needs_settable_probe(slot: Option<&BatchSlot<bool>>) -> bool {
     !slot.is_some_and(|slot| slot.error == Some(kAXErrorAttributeUnsupported))
 }
 
+/// Maximum raw tree depth visited before stopping early when collapsing
+/// unnamed layout wrappers in `AppWindow` mode (mirrors Windows UIA).
+fn max_raw_walk_depth(max_depth: usize) -> usize {
+    max_depth.saturating_mul(6).max(150)
+}
+
+/// Maximum raw nodes visited before stopping early when collapsing unnamed
+/// layout wrappers in `AppWindow` mode so deeply nested Electron/Chromium DOMs
+/// do not exhaust `max_elements` on empty wrapper `<div>`s.
+fn max_raw_walk_visited(max_elements: usize) -> usize {
+    max_elements.saturating_mul(4).max(8_000)
+}
+
+/// Returns `true` when an `AppWindow`-mode node is a pure unnamed, stateless
+/// layout wrapper that `project_app_nodes` would unconditionally collapse.
+/// Skipping emission and semantic depth/element accounting during the walk
+/// keeps deeply nested Chromium/Electron trees (e.g. VS Code) from hitting
+/// `max_depth` or `max_elements` early.
+#[allow(clippy::too_many_arguments)]
+fn is_collapsible_app_layout_wrapper(
+    role: &str,
+    is_actionable: bool,
+    focusable_or_selectable: bool,
+    selectable: bool,
+    focused: Option<bool>,
+    actions: &[String],
+    enabled: Option<bool>,
+    visible_title: &str,
+    visible_value: &str,
+    visible_description: &str,
+    identifier: Option<&str>,
+    help: Option<&str>,
+    has_title_ui_element: bool,
+    value_state: Option<&str>,
+    value_description: Option<&str>,
+    selected: Option<bool>,
+    has_renderable_range: bool,
+) -> bool {
+    if !matches!(
+        role,
+        "AXGroup" | "AXScrollArea" | "AXLayoutArea" | "AXUnknown"
+    ) {
+        return false;
+    }
+    if is_actionable
+        || focusable_or_selectable
+        || selectable
+        || focused == Some(true)
+        || selected == Some(true)
+        || !actions.is_empty()
+        || enabled == Some(false)
+        || has_title_ui_element
+    {
+        return false;
+    }
+    visible_title.is_empty()
+        && visible_value.is_empty()
+        && visible_description.is_empty()
+        && identifier.is_none()
+        && help.is_none()
+        && value_state.is_none_or(str::is_empty)
+        && value_description.is_none()
+        && !has_renderable_range
+}
+
 fn is_addressable(actions_present: bool, value_settable: bool, enabled: Option<bool>) -> bool {
     (actions_present || value_settable) && enabled != Some(false)
 }
@@ -663,9 +728,11 @@ fn walk_tree_with_deadline(
 
         // Walk each top-level child at depth 0.
         let mut visited_identities = HashSet::new();
+        let mut raw_visited = 0usize;
         for child in walk_these {
             walk_element(
                 child,
+                0,
                 0,
                 None,
                 false,
@@ -675,6 +742,7 @@ fn walk_tree_with_deadline(
                 &mut lines,
                 &mut index_counter,
                 &mut visited_count,
+                &mut raw_visited,
                 &mut truncated,
                 &mut complete,
                 max_elements,
@@ -761,6 +829,7 @@ fn walk_tree_with_deadline(
 unsafe fn walk_element(
     element: AXUIElementRef,
     depth: usize,
+    raw_depth: usize,
     parent_index: Option<usize>,
     in_web_content: bool,
     mode: WalkMode,
@@ -769,6 +838,7 @@ unsafe fn walk_element(
     lines: &mut Vec<(usize, String)>,
     counter: &mut usize,
     visited_count: &mut usize,
+    raw_visited: &mut usize,
     truncated: &mut bool,
     complete: &mut bool,
     max_elements: usize,
@@ -787,7 +857,13 @@ unsafe fn walk_element(
     if visited_identities.contains(&identity) {
         return;
     }
-    if depth <= max_depth && *visited_count < max_elements {
+    let max_raw_depth = max_raw_walk_depth(max_depth);
+    let max_raw_visited = max_raw_walk_visited(max_elements);
+    if depth <= max_depth
+        && raw_depth <= max_raw_depth
+        && *visited_count < max_elements
+        && *raw_visited < max_raw_visited
+    {
         if observation_budget
             .as_mut()
             .is_some_and(|budget| !budget.admit())
@@ -801,6 +877,7 @@ unsafe fn walk_element(
     walk_element_contents(
         element,
         depth,
+        raw_depth,
         parent_index,
         in_web_content,
         mode,
@@ -809,6 +886,7 @@ unsafe fn walk_element(
         lines,
         counter,
         visited_count,
+        raw_visited,
         truncated,
         complete,
         max_elements,
@@ -823,6 +901,7 @@ unsafe fn walk_element(
 unsafe fn walk_element_contents(
     element: AXUIElementRef,
     depth: usize,
+    raw_depth: usize,
     parent_index: Option<usize>,
     in_web_content: bool,
     mode: WalkMode,
@@ -831,6 +910,7 @@ unsafe fn walk_element_contents(
     lines: &mut Vec<(usize, String)>,
     counter: &mut usize,
     visited_count: &mut usize,
+    raw_visited: &mut usize,
     truncated: &mut bool,
     complete: &mut bool,
     max_elements: usize,
@@ -839,19 +919,24 @@ unsafe fn walk_element_contents(
     observation_budget: &mut Option<ObservationWalkBudget>,
     web_area_seen: &mut bool,
 ) {
-    if depth > max_depth {
+    let max_raw_depth = max_raw_walk_depth(max_depth);
+    if depth > max_depth || raw_depth > max_raw_depth {
         super::bindings::note_incomplete("walk", "max_depth exceeded");
         *truncated = true;
         return;
     }
     // Enforce total-node cap — mirrors Swift's maxElements guard.
     // Set the truncated flag only when we actually stop early.
-    if *visited_count >= max_elements {
+    let max_raw_visited = max_raw_walk_visited(max_elements);
+    if *visited_count >= max_elements || *raw_visited >= max_raw_visited {
         super::bindings::note_incomplete("walk", "max_elements truncated");
         *truncated = true;
         return;
     }
-    *visited_count += 1;
+    *raw_visited += 1;
+    if mode != WalkMode::AppWindow {
+        *visited_count += 1;
+    }
 
     // Messaging timeouts are per AX object, not inherited from the application
     // element, so every descendant must be bounded before any attribute read.
@@ -939,6 +1024,7 @@ unsafe fn walk_element_contents(
             walk_element(
                 child,
                 depth,
+                raw_depth + 1,
                 parent_index,
                 in_web_content,
                 mode,
@@ -947,6 +1033,7 @@ unsafe fn walk_element_contents(
                 lines,
                 counter,
                 visited_count,
+                raw_visited,
                 truncated,
                 complete,
                 max_elements,
@@ -1076,14 +1163,11 @@ unsafe fn walk_element_contents(
                 | "AXImage"
         );
     let has_actionable_action = native_actions.iter().any(|action| {
-        mode == WalkMode::Legacy
-            || (!matches!(action.as_str(), "AXShowAlternateUI" | "AXShowDefaultUI")
-                && !(is_web_display_or_layout
-                    && super::projection::is_boilerplate_web_action(
-                        action.as_str(),
-                        in_web_content,
-                    ))
-                && !(is_inherited_empty_web_group && action.as_str() == "AXPress"))
+        !(is_web_display_or_layout
+            && super::projection::is_boilerplate_web_action(action.as_str(), in_web_content))
+            && (mode == WalkMode::Legacy
+                || (!matches!(action.as_str(), "AXShowAlternateUI" | "AXShowDefaultUI")
+                    && !(is_inherited_empty_web_group && action.as_str() == "AXPress")))
     });
     // Some native controls expose no AX action names but do expose a writable
     // AXValue. Finder's transient inline-rename field is the important case:
@@ -1106,24 +1190,26 @@ unsafe fn walk_element_contents(
     let actions = native_actions
         .into_iter()
         .filter(|action| {
-            mode == WalkMode::Legacy
-                || (!super::projection::is_boilerplate_web_action(action, in_web_content)
-                    && !(is_inherited_empty_web_group && action.as_str() == "AXPress")
-                    && super::projection::app_action_is_interesting(
-                        action,
-                        &role,
-                        value_settable,
-                        |attribute| {
-                            let scrollbar = copy_element_attr_with_status(element, attribute);
-                            *complete &= scrollbar.complete;
-                            if let Some(scrollbar) = scrollbar.value {
-                                CFRelease(scrollbar as CFTypeRef);
-                                true
-                            } else {
-                                !scrollbar.complete
-                            }
-                        },
-                    ))
+            !(is_web_display_or_layout
+                && super::projection::is_boilerplate_web_action(action, in_web_content))
+                && (mode == WalkMode::Legacy
+                    || (!super::projection::is_boilerplate_web_action(action, in_web_content)
+                        && !(is_inherited_empty_web_group && action.as_str() == "AXPress")
+                        && super::projection::app_action_is_interesting(
+                            action,
+                            &role,
+                            value_settable,
+                            |attribute| {
+                                let scrollbar = copy_element_attr_with_status(element, attribute);
+                                *complete &= scrollbar.complete;
+                                if let Some(scrollbar) = scrollbar.value {
+                                    CFRelease(scrollbar as CFTypeRef);
+                                    true
+                                } else {
+                                    !scrollbar.complete
+                                }
+                            },
+                        )))
         })
         .collect::<Vec<_>>();
     // A closed submenu can keep its descendants in AXChildren while reporting
@@ -1205,6 +1291,7 @@ unsafe fn walk_element_contents(
             walk_element(
                 child,
                 depth + 1,
+                raw_depth + 1,
                 parent_index,
                 in_web_content,
                 mode,
@@ -1213,6 +1300,7 @@ unsafe fn walk_element_contents(
                 lines,
                 counter,
                 visited_count,
+                raw_visited,
                 truncated,
                 complete,
                 max_elements,
@@ -1226,14 +1314,6 @@ unsafe fn walk_element_contents(
         return;
     }
 
-    let element_ptr = element as usize;
-    let identity = Some(AXIdentity::retained(element));
-    let frame_read = match (batch_pos, batch_size) {
-        (Some(pos), Some(sz)) => WalkAttributes::into_frame(pos, sz),
-        _ => element_screen_rect_with_status(element),
-    };
-    *complete &= frame_read.complete;
-    let frame = frame_read.value;
     // App projection also needs state on descriptive, disabled display nodes.
     let control_state =
         read_control_state_if_actionable(is_actionable || mode != WalkMode::Legacy, || {
@@ -1274,6 +1354,71 @@ unsafe fn walk_element_contents(
                 selected: selected.value,
             }
         });
+    let has_renderable_range = matches!(
+        (control_state.min_value, control_state.max_value),
+        (Some(min), Some(max)) if min.is_finite() && max.is_finite() && max > min
+    );
+    if mode == WalkMode::AppWindow
+        && is_collapsible_app_layout_wrapper(
+            &role,
+            is_actionable,
+            focusable_or_selectable,
+            selectable,
+            focused,
+            &actions,
+            enabled,
+            &visible_title,
+            &visible_value,
+            &visible_description,
+            identifier.as_deref(),
+            help.as_deref(),
+            title_ui_element.is_some(),
+            control_state.value_state.as_deref(),
+            control_state.value_description.as_deref(),
+            control_state.selected,
+            has_renderable_range,
+        )
+    {
+        let children = copy_children_with_status(element);
+        *complete &= children.complete;
+        for child in children.elements {
+            walk_element(
+                child,
+                depth,
+                raw_depth + 1,
+                parent_index,
+                in_web_content,
+                mode,
+                visited_identities,
+                nodes,
+                lines,
+                counter,
+                visited_count,
+                raw_visited,
+                truncated,
+                complete,
+                max_elements,
+                max_depth,
+                deadline,
+                observation_budget,
+                web_area_seen,
+            );
+            CFRelease(child as CFTypeRef);
+        }
+        return;
+    }
+    if mode == WalkMode::AppWindow {
+        *visited_count += 1;
+    }
+
+    let element_ptr = element as usize;
+    let identity = Some(AXIdentity::retained(element));
+    let frame_read = match (batch_pos, batch_size) {
+        (Some(pos), Some(sz)) => WalkAttributes::into_frame(pos, sz),
+        _ => element_screen_rect_with_status(element),
+    };
+    *complete &= frame_read.complete;
+    let frame = frame_read.value;
     let rich_text = (mode != WalkMode::Legacy)
         .then(|| super::app_text::read_rich_text(element, &role, value.as_deref()))
         .flatten();
@@ -1394,6 +1539,7 @@ unsafe fn walk_element_contents(
         walk_element(
             child,
             depth + 1,
+            raw_depth + 1,
             next_parent,
             in_web_content,
             mode,
@@ -1402,6 +1548,7 @@ unsafe fn walk_element_contents(
             lines,
             counter,
             visited_count,
+            raw_visited,
             truncated,
             complete,
             max_elements,
@@ -1669,6 +1816,7 @@ mod tests {
                 walk_element(
                     element,
                     0,
+                    0,
                     None,
                     false,
                     WalkMode::Legacy,
@@ -1677,6 +1825,7 @@ mod tests {
                     &mut lines,
                     &mut 0,
                     &mut visited,
+                    &mut 0,
                     &mut truncated,
                     &mut complete,
                     2000,
@@ -1714,6 +1863,7 @@ mod tests {
             walk_element(
                 std::ptr::null_mut(),
                 0,
+                0,
                 None,
                 false,
                 WalkMode::Legacy,
@@ -1722,6 +1872,7 @@ mod tests {
                 &mut lines,
                 &mut 0,
                 &mut visited,
+                &mut 0,
                 &mut truncated,
                 &mut complete,
                 2000,
@@ -1752,6 +1903,7 @@ mod tests {
                     walk_element_contents(
                         std::ptr::null_mut(),
                         depth,
+                        depth,
                         None,
                         false,
                         WalkMode::Legacy,
@@ -1760,6 +1912,7 @@ mod tests {
                         &mut Vec::new(),
                         &mut 0,
                         &mut visited,
+                        &mut 0,
                         &mut truncated,
                         &mut complete,
                         2000,
@@ -1773,6 +1926,188 @@ mod tests {
                 assert_eq!(complete, reads_ok);
             }
         }
+    }
+
+    #[test]
+    fn collapsible_app_layout_wrapper_matches_projection_rules() {
+        assert!(is_collapsible_app_layout_wrapper(
+            "AXGroup",
+            false,
+            false,
+            false,
+            None,
+            &[],
+            Some(true),
+            "",
+            "",
+            "",
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+            false,
+        ));
+        assert!(is_collapsible_app_layout_wrapper(
+            "AXScrollArea",
+            false,
+            false,
+            false,
+            Some(false),
+            &[],
+            None,
+            "",
+            "",
+            "",
+            None,
+            None,
+            false,
+            None,
+            None,
+            Some(false),
+            false,
+        ));
+        // Named, actionable, disabled, focused, or non-layout nodes are kept.
+        assert!(!is_collapsible_app_layout_wrapper(
+            "AXGroup",
+            false,
+            false,
+            false,
+            None,
+            &[],
+            Some(true),
+            "Sidebar",
+            "",
+            "",
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+            false,
+        ));
+        assert!(!is_collapsible_app_layout_wrapper(
+            "AXGroup",
+            true,
+            false,
+            false,
+            None,
+            &[],
+            Some(true),
+            "",
+            "",
+            "",
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+            false,
+        ));
+        assert!(!is_collapsible_app_layout_wrapper(
+            "AXGroup",
+            false,
+            false,
+            false,
+            None,
+            &[],
+            Some(false),
+            "",
+            "",
+            "",
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+            false,
+        ));
+        assert!(!is_collapsible_app_layout_wrapper(
+            "AXWebArea",
+            false,
+            false,
+            false,
+            None,
+            &[],
+            Some(true),
+            "",
+            "",
+            "",
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+            false,
+        ));
+    }
+
+    #[test]
+    fn raw_depth_and_visited_caps_guard_pathological_wrapper_chains() {
+        let mut truncated = false;
+        let mut complete = true;
+        let mut visited = 0;
+        let mut raw_visited = 0;
+        unsafe {
+            walk_element_contents(
+                std::ptr::null_mut(),
+                0,
+                max_raw_walk_depth(25) + 1,
+                None,
+                false,
+                WalkMode::AppWindow,
+                &mut HashSet::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut 0,
+                &mut visited,
+                &mut raw_visited,
+                &mut truncated,
+                &mut complete,
+                2000,
+                25,
+                None,
+                &mut None,
+                &mut false,
+            );
+        }
+        assert!(truncated);
+        assert!(complete);
+
+        let mut truncated = false;
+        let mut complete = true;
+        let mut visited = 0;
+        let mut raw_visited = max_raw_walk_visited(2000);
+        unsafe {
+            walk_element_contents(
+                std::ptr::null_mut(),
+                0,
+                0,
+                None,
+                false,
+                WalkMode::AppWindow,
+                &mut HashSet::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut 0,
+                &mut visited,
+                &mut raw_visited,
+                &mut truncated,
+                &mut complete,
+                2000,
+                25,
+                None,
+                &mut None,
+                &mut false,
+            );
+        }
+        assert!(truncated);
+        assert!(complete);
     }
 
     use super::*;

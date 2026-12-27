@@ -19,6 +19,7 @@
 //! `SALTMPSUBFRAME 'Font Color'` popup appears.
 
 use std::ptr::null_mut;
+use std::time::{Duration, Instant};
 
 use windows::core::{Interface, VARIANT};
 use windows::Win32::Foundation::HWND;
@@ -62,14 +63,21 @@ const ROLE_SYSTEM_SPLITBUTTON: i32 = 0x3E;
 
 const MAX_DEPTH: usize = 25;
 const MAX_TOTAL_ELEMENTS: usize = 5000;
+const DEFAULT_MSAA_WALK_BUDGET: Duration = Duration::from_secs(5);
 
 /// Walk the MSAA tree for the window with the given HWND. Used as fallback
-/// for SAL/VCL targets where the UIA walker would hang.
+/// for SAL/VCL targets and UIA modal dialogs where UIA resolution fails.
 pub fn walk_msaa_tree(hwnd: u64) -> UiaTreeResult {
-    unsafe { walk_unsafe(hwnd) }
+    walk_msaa_tree_bounded(hwnd, DEFAULT_MSAA_WALK_BUDGET)
 }
 
-unsafe fn walk_unsafe(hwnd: u64) -> UiaTreeResult {
+/// Walk the MSAA tree for `hwnd` within a cooperative wall-clock `budget`.
+pub fn walk_msaa_tree_bounded(hwnd: u64, budget: Duration) -> UiaTreeResult {
+    unsafe { walk_unsafe(hwnd, budget) }
+}
+
+unsafe fn walk_unsafe(hwnd: u64, budget: Duration) -> UiaTreeResult {
+    let deadline = Instant::now() + budget;
     let hwnd_win = HWND(hwnd as *mut _);
     let mut raw_root: *mut std::ffi::c_void = null_mut();
     // AccessibleObjectFromWindow returns IAccessible (as `*mut c_void` typed
@@ -99,6 +107,7 @@ unsafe fn walk_unsafe(hwnd: u64) -> UiaTreeResult {
     let mut lines: Vec<(usize, String)> = Vec::new();
     let mut counter = 0usize;
     let mut total = 0usize;
+    let mut budget_exhausted = false;
 
     walk(
         &root,
@@ -108,16 +117,22 @@ unsafe fn walk_unsafe(hwnd: u64) -> UiaTreeResult {
         &mut lines,
         &mut counter,
         &mut total,
+        deadline,
+        &mut budget_exhausted,
     );
 
     let tree_markdown = render_lines(&lines);
+    let mut incomplete_notes = vec!["msaa_full_only".into()];
+    if budget_exhausted {
+        incomplete_notes.push("msaa_walk_budget_exceeded".into());
+    }
     UiaTreeResult {
         tree_markdown,
         nodes,
         backend: UiaBackend::Msaa,
         complete: false,
-        truncated: total >= MAX_TOTAL_ELEMENTS,
-        incomplete_notes: vec!["msaa_full_only".into()],
+        truncated: total >= MAX_TOTAL_ELEMENTS || budget_exhausted,
+        incomplete_notes,
     }
 }
 
@@ -130,7 +145,13 @@ unsafe fn walk(
     lines: &mut Vec<(usize, String)>,
     counter: &mut usize,
     total: &mut usize,
+    deadline: Instant,
+    budget_exhausted: &mut bool,
 ) {
+    if Instant::now() >= deadline {
+        *budget_exhausted = true;
+        return;
+    }
     if depth >= MAX_DEPTH || *total >= MAX_TOTAL_ELEMENTS {
         return;
     }
@@ -248,6 +269,10 @@ unsafe fn walk(
         // Recurse via accChildCount + get_accChild.
         let child_count: i32 = acc.accChildCount().unwrap_or(0);
         for i in 1..=child_count {
+            if Instant::now() >= deadline {
+                *budget_exhausted = true;
+                break;
+            }
             let child_var = VARIANT::from(i);
             // accChild returns IDispatch — query for IAccessible.
             if let Ok(child_disp) = acc.get_accChild(&child_var) {
@@ -260,6 +285,8 @@ unsafe fn walk(
                         lines,
                         counter,
                         total,
+                        deadline,
+                        budget_exhausted,
                     );
                 }
             }
@@ -271,6 +298,10 @@ unsafe fn walk(
     // still recurse, propagating the same parent_index.
     let child_count: i32 = acc.accChildCount().unwrap_or(0);
     for i in 1..=child_count {
+        if Instant::now() >= deadline {
+            *budget_exhausted = true;
+            break;
+        }
         let child_var = VARIANT::from(i);
         if let Ok(child_disp) = acc.get_accChild(&child_var) {
             if let Ok(child_acc) = child_disp.cast::<IAccessible>() {
@@ -282,6 +313,8 @@ unsafe fn walk(
                     lines,
                     counter,
                     total,
+                    deadline,
+                    budget_exhausted,
                 );
             }
         }
