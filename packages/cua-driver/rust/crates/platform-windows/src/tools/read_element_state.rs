@@ -121,14 +121,14 @@ impl Tool for ReadElementStateTool {
             state
         });
         let result = match tokio::time::timeout(timeout, worker).await {
-            Ok(Ok(state)) => ToolResult::text("").with_structured(state),
+            Ok(Ok(state)) => ToolResult::default().with_structured(state),
             Ok(Err(error)) => ToolResult::error(format!("element read failed: {error}")),
             Err(_) => {
                 let mut state = json!({"readable":false,"readback_timed_out":true});
                 if crate::uia_worker::is_worker_process() {
                     state["_uia_worker_restart_required"] = json!(true);
                 }
-                ToolResult::text("").with_structured(state)
+                ToolResult::default().with_structured(state)
             }
         };
         drop(cancellation);

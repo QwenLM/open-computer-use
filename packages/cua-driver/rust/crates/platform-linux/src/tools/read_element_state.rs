@@ -51,7 +51,7 @@ impl Tool for ReadElementStateTool {
         };
         let identity = index.and_then(|index| cache.get_element_identity(pid, xid, index));
         if index.is_some() && identity.is_none() {
-            return ToolResult::text("").with_structured(json!({"readable":false}));
+            return ToolResult::default().with_structured(json!({"readable":false}));
         }
         let focused = args.bool_or("focused", false);
         let fields = args.str_array("fields");
@@ -67,8 +67,8 @@ impl Tool for ReadElementStateTool {
         })
         .await
         {
-            Ok(Ok(state)) => ToolResult::text("").with_structured(state),
-            Ok(Err(_)) => ToolResult::text("").with_structured(json!({"readable":false})),
+            Ok(Ok(state)) => ToolResult::default().with_structured(state),
+            Ok(Err(_)) => ToolResult::default().with_structured(json!({"readable":false})),
             Err(error) => ToolResult::error(format!("element read failed: {error}")),
         }
     }

@@ -26,13 +26,13 @@ describe('CUA SDK release workflow', () => {
   it('never publishes a manual dry run, including one dispatched on a native tag', () => {
     const release = parse(workflow);
     const cases = [
-      ['push', 'refs/tags/cua-driver-rs-v0.33.2', undefined, true],
+      ['push', 'refs/tags/cua-driver-rs-v0.33.3', undefined, true],
       ['push', 'refs/heads/main', undefined, false],
-      ['push', 'refs/tags/other-v0.33.2', undefined, false],
+      ['push', 'refs/tags/other-v0.33.3', undefined, false],
       ['workflow_dispatch', 'refs/heads/main', true, false],
-      ['workflow_dispatch', 'refs/tags/cua-driver-rs-v0.33.2', true, false],
+      ['workflow_dispatch', 'refs/tags/cua-driver-rs-v0.33.3', true, false],
       ['workflow_dispatch', 'refs/heads/main', false, true],
-      ['pull_request', 'refs/tags/cua-driver-rs-v0.33.2', false, false],
+      ['pull_request', 'refs/tags/cua-driver-rs-v0.33.3', false, false],
     ];
     for (const name of [
       'release',

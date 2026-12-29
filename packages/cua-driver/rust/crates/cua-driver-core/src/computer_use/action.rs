@@ -244,7 +244,11 @@ pub(super) fn acknowledge(
     if let Some(advisory) = &advisory {
         structured["advisory"] = json!(advisory);
     }
-    let mut output = ToolResult::text(advisory.unwrap_or_default()).with_structured(structured);
+    let mut output = match advisory {
+        Some(text) if !text.is_empty() => ToolResult::text(text),
+        _ => ToolResult::default(),
+    }
+    .with_structured(structured);
     output.action_record = result.action_record;
     Ok(output)
 }
@@ -383,13 +387,25 @@ mod tests {
                 true,
             ),
         ] {
-            let output = acknowledge("click", "1", result(transport, actual), Readback::default())
-                .unwrap()
-                .structured_content
-                .unwrap();
+            let tool_result =
+                acknowledge("click", "1", result(transport, actual), Readback::default()).unwrap();
+            let output = tool_result.structured_content.unwrap();
             assert_eq!(output["delivery"], delivery);
             assert_eq!(output.get("advisory").is_some(), advisory);
             assert_eq!(output["retry"], "unsafe");
+            if advisory {
+                assert_eq!(tool_result.content.len(), 1);
+                assert!(matches!(
+                    &tool_result.content[0],
+                    crate::protocol::Content::Text { text, .. } if !text.is_empty()
+                ));
+            } else {
+                assert!(
+                    tool_result.content.is_empty(),
+                    "actions without advisory must not emit empty text blocks: {:?}",
+                    tool_result.content
+                );
+            }
         }
     }
     #[test]

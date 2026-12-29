@@ -1,3 +1,12 @@
+# 0.33.3 (unreleased)
+
+- Omit empty MCP text content blocks (`{"type":"text","text":""}`) from tool results (`cua-driver-core`, `platform-linux`, `platform-macos`, `platform-windows`):
+  - Stop constructing an empty `Content::Text` entry in `computer_use/action.rs` when `advisory` is `None` (normal delivered actions without `wait_for`), returning `content: []` alongside `structuredContent`.
+  - Make `ToolResult::text("")` return `ToolResult::default()` (empty `content` vector) so no tool can accidentally emit an empty text content block on the MCP wire, and switch `cancel_wait` and `read_element_state` across all platforms to `ToolResult::default()`.
+  - Prevents strict Anthropic Messages API endpoints from rejecting MCP tool results with `HTTP 400: messages: text content blocks must be non-empty` (especially through compatibility layers that append serialized `structuredContent` to `content`) while preserving `@qwen-code/cua-sdk` / `@qwen-code/node-repl-mcp` advisory detection semantics.
+
+See [release preparation history](../../../docs/histories/2026-12-29-release-0.33.3-preparation.md).
+
 # 0.33.2 (unreleased)
 
 - Improve Windows UIA modal-dialog and transient empty-tree recovery (`platform-windows`): fall back to a lightweight window-property root cache request (without pattern queries) when full `ElementFromHandleBuildCache` fails, fall back to bounded MSAA (`oleacc.dll`) when UIA root resolution fails or yields zero actionable elements, add a cooperative wall-clock budget to MSAA traversal, and retain live `SnapshotKind::Msaa` element bindings for non-empty MSAA observations while keeping cross-revision RuntimeId stability UIA-only.
