@@ -927,7 +927,7 @@ impl ComputerUseRuntime {
                 ));
             }
             self.waits.cancel(&args["wait_id"])?;
-            return Ok(ToolResult::text(""));
+            return Ok(ToolResult::default());
         }
         let wait_id = if registry.programmatic_computer_use() && args.get("wait_for").is_some() {
             args.as_object_mut().and_then(|args| args.remove("wait_id"))
@@ -2670,6 +2670,11 @@ mod tests {
         let output = result.structured_content.unwrap();
         assert_eq!(output["delivery"], "delivered_verified");
         assert!(output.get("advisory").is_none());
+        assert!(
+            result.content.is_empty(),
+            "delivered action without advisory must omit empty text blocks: {:?}",
+            result.content
+        );
         let calls = fixture.calls.lock().unwrap();
         assert_eq!(
             calls

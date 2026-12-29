@@ -341,6 +341,10 @@ impl ToolResult {
     }
 
     pub fn text(msg: impl Into<String>) -> Self {
+        let msg = msg.into();
+        if msg.is_empty() {
+            return Self::default();
+        }
         Self {
             content: vec![Content::text(msg)],
             ..Default::default()
@@ -774,5 +778,22 @@ mod initialize_metadata_tests {
         }))
         .unwrap();
         assert!(req.initialize_metadata().is_none());
+    }
+
+    #[test]
+    fn empty_tool_result_text_omits_empty_text_content_block() {
+        let empty = ToolResult::text("").with_structured(serde_json::json!({"sent": true}));
+        assert!(empty.content.is_empty());
+        let serialized = serde_json::to_value(&empty).unwrap();
+        assert_eq!(serialized["content"], serde_json::json!([]));
+        assert_eq!(serialized["structuredContent"]["sent"], true);
+
+        let non_empty = ToolResult::text("hello");
+        assert_eq!(non_empty.content.len(), 1);
+        let serialized = serde_json::to_value(&non_empty).unwrap();
+        assert_eq!(
+            serialized["content"],
+            serde_json::json!([{"type": "text", "text": "hello"}])
+        );
     }
 }

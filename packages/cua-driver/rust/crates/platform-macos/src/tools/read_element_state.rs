@@ -96,7 +96,7 @@ impl Tool for ReadElementStateTool {
         })
         .await
         {
-            Ok(state) => ToolResult::text("").with_structured(state),
+            Ok(state) => ToolResult::default().with_structured(state),
             Err(error) => ToolResult::error(format!("element read failed: {error}")),
         }
     }
