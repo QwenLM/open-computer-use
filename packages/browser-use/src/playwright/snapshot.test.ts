@@ -144,16 +144,172 @@ describe('Playwright AI snapshots', () => {
       fixture.locators.get('e2')?.value,
     );
   });
+
+  it('redacts password input values while preserving non-password textboxes and refs', async () => {
+    const raw = [
+      '- form [ref=e1]:',
+      '  - textbox "Email" [ref=e2]: alice@example.com',
+      '  - textbox "Account Password" [ref=e3]: DummyTestPass_99',
+      '  - textbox "Empty Password" [ref=e4]',
+    ].join('\n');
+    const fixture = fakePage(raw, {
+      elements: new Map([
+        ['e2', fakeDomElement({ tagName: 'INPUT', type: 'email' })],
+        ['e3', fakeDomElement({ tagName: 'INPUT', type: 'password' })],
+        ['e4', fakeDomElement({ tagName: 'INPUT', type: 'password' })],
+      ]),
+    });
+    const state = tab(fixture.page);
+
+    const result = await snapshotTab(state);
+
+    expect(result).toBe(
+      [
+        '- form [ref=e1]:',
+        '  - textbox "Email" [ref=e2]: alice@example.com',
+        '  - textbox "Account Password" [ref=e3]: ••••••••',
+        '  - textbox "Empty Password" [ref=e4]',
+      ].join('\n'),
+    );
+    expect(result).not.toContain('DummyTestPass_99');
+    // Empty password textbox has no value to inspect.
+    expect(fixture.locators.has('e4')).toBe(false);
+    // Masked password ref remains usable for subsequent actions.
+    await expect(snapshotRefLocator(state, 'e3')).resolves.toBe(
+      fixture.locators.get('e3')?.value,
+    );
+  });
+
+  it('redacts password values across quoted keys, placeholder blocks, iframes, and text-security styles', async () => {
+    const raw = [
+      `- 'textbox "Password:" [active] [ref=e2]': "secret: #1"`,
+      '- textbox "PIN" [ref=e3]:',
+      '  - /placeholder: Enter PIN',
+      '  - text: 482910',
+      '- textbox "Masked Notes" [ref=e4]: hidden-via-css',
+      '- iframe [ref=e5]:',
+      '  - textbox "SSO Password" [ref=f1e2]: FrameSecret!',
+    ].join('\n');
+    const fixture = fakePage(raw, {
+      elements: new Map([
+        ['e2', fakeDomElement({ tagName: 'INPUT', type: 'password' })],
+        ['e3', fakeDomElement({ tagName: 'INPUT', type: 'password' })],
+        [
+          'e4',
+          fakeDomElement({
+            tagName: 'INPUT',
+            type: 'text',
+            webkitTextSecurity: 'disc',
+          }),
+        ],
+        ['f1e2', fakeDomElement({ tagName: 'INPUT', type: 'password' })],
+      ]),
+    });
+
+    const result = await snapshotTab(tab(fixture.page));
+
+    expect(result).toBe(
+      [
+        `- 'textbox "Password:" [active] [ref=e2]': ••••••••`,
+        '- textbox "PIN" [ref=e3]:',
+        '  - /placeholder: Enter PIN',
+        '  - text: ••••••••',
+        '- textbox "Masked Notes" [ref=e4]: ••••••••',
+        '- iframe [ref=e5]:',
+        '  - textbox "SSO Password" [ref=f1e2]: ••••••••',
+      ].join('\n'),
+    );
+  });
+
+  it('fails closed when inspecting a filled textbox throws', async () => {
+    const raw = '- textbox "Password" [ref=e2]: TransientSecret';
+    const fixture = fakePage(raw, {
+      throwingEvaluateRefs: new Set(['e2']),
+    });
+
+    const result = await snapshotTab(tab(fixture.page));
+
+    expect(result).toBe('- textbox "Password" [ref=e2]: ••••••••');
+  });
+
+  it('ignores ref-like text inside labels, skips placeholder-only passwords, and redacts block scalar values', async () => {
+    const raw = [
+      '- textbox "Use [ref=e99] here" [ref=e2]: public-value',
+      '- textbox "Empty with placeholder" [ref=e3]:',
+      '  - /placeholder: Enter password',
+      '- textbox "Multiline secret" [ref=e4]:',
+      '  - text: |-',
+      '      secret-line-1',
+      '      secret-line-2',
+      '- button "Submit" [ref=e5]',
+    ].join('\n');
+    const fixture = fakePage(raw, {
+      elements: new Map([
+        ['e2', fakeDomElement({ tagName: 'INPUT', type: 'text' })],
+        ['e3', fakeDomElement({ tagName: 'INPUT', type: 'password' })],
+        [
+          'e4',
+          fakeDomElement({
+            tagName: 'TEXTAREA',
+            webkitTextSecurity: 'disc',
+          }),
+        ],
+        ['e99', fakeDomElement({ tagName: 'INPUT', type: 'password' })],
+      ]),
+    });
+
+    const result = await snapshotTab(tab(fixture.page));
+
+    expect(result).toBe(
+      [
+        '- textbox "Use [ref=e99] here" [ref=e2]: public-value',
+        '- textbox "Empty with placeholder" [ref=e3]:',
+        '  - /placeholder: Enter password',
+        '- textbox "Multiline secret" [ref=e4]:',
+        '  - text: ••••••••',
+        '- button "Submit" [ref=e5]',
+      ].join('\n'),
+    );
+    expect(fixture.locators.has('e99')).toBe(false);
+    expect(fixture.locators.has('e3')).toBe(false);
+  });
 });
 
 function tab(page: Page): TabState {
   return { page } as unknown as TabState;
 }
 
+interface FakeDomElementSpec {
+  tagName: string;
+  type?: string;
+  webkitTextSecurity?: string;
+}
+
+function fakeDomElement(spec: FakeDomElementSpec): Element {
+  const attrs = new Map<string, string>();
+  if (spec.type !== undefined) attrs.set('type', spec.type);
+  const style = {
+    getPropertyValue: (prop: string) =>
+      prop === '-webkit-text-security' ? (spec.webkitTextSecurity ?? '') : '',
+  };
+  return {
+    tagName: spec.tagName,
+    type: spec.type ?? '',
+    getAttribute: (name: string) => attrs.get(name) ?? null,
+    ownerDocument: {
+      defaultView: {
+        getComputedStyle: () => style,
+      },
+    },
+  } as unknown as Element;
+}
+
 function fakePage(
   snapshot: string,
   options: {
     missing?: ReadonlySet<string>;
+    elements?: ReadonlyMap<string, Element>;
+    throwingEvaluateRefs?: ReadonlySet<string>;
   } = {},
 ): {
   page: Page;
@@ -190,6 +346,8 @@ function fakeLocator(
     >;
     missing?: ReadonlySet<string>;
     rootSnapshot?: string;
+    elements?: ReadonlyMap<string, Element>;
+    throwingEvaluateRefs?: ReadonlySet<string>;
   },
 ): {
   value: Locator;
@@ -199,6 +357,15 @@ function fakeLocator(
   const methods = {
     ariaSnapshot,
     count: vi.fn(async () => (options.missing?.has(ref) ? 0 : 1)),
+    evaluateAll: vi.fn(
+      async (fn: (elements: Element[]) => unknown): Promise<unknown> => {
+        if (options.throwingEvaluateRefs?.has(ref)) {
+          throw new Error('Execution context was destroyed');
+        }
+        const element = options.elements?.get(ref);
+        return fn(element === undefined ? [] : [element]);
+      },
+    ),
   };
   return { value: methods as unknown as Locator, ariaSnapshot };
 }
